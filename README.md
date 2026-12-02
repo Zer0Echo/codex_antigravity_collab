@@ -1,7 +1,7 @@
 # Codex Antigravity Collab (`codex-collab`)
 
-> **Gemini 负责全局理解与总控，GPT (Codex) 负责深度科研推导、硬核工程攻坚与独立对抗评审。**  
-> A zero-dependency, security-hardened **Google Antigravity** plugin (`v1.3.0`) that orchestrates **OpenAI Codex CLI** (`>= 0.154.0`) through a hybrid sync/async MCP stdio bridge.
+> **Gemini 负责全局理解与总控，GPT (Codex) 负责深度科研推导、跨模型家族独立审稿、硬核工程攻坚与对抗评审。**  
+> A zero-dependency, security-hardened **Google Antigravity** plugin (`v1.4.0`) that orchestrates **OpenAI Codex CLI** (`>= 0.154.0`) through a hybrid sync/async MCP stdio bridge.
 
 ---
 
@@ -120,6 +120,21 @@ EOF
 | `codex_wait` | 等待后台长任务 | 单调时钟预算阻塞等待指定 `job_id`（单次上限 `150s`），支持 MCP 取消信号提前唤醒 |
 | `codex_status` | 查看进度或历史列表 | 传 `job_id` 只读查看实时 JSONL 事件摘要；不传则从元数据快速列出最近任务 |
 | `codex_cancel` | 安全终止后台任务 | 已完成任务直接幂等返回；活跃任务校验进程归属后发送进程组 `SIGTERM` -> `SIGKILL` |
+
+---
+
+## 内置科研全周期剧本 (`references/research-playbooks.md`)
+
+遵循 **`Builder != Referee`（跨模型家族独立盲审）** 原则，插件内置了渐进式按需加载的 6 套科研标准剧本（平时纯写工程代码零额外 Token 开销，进入科研任务时自动激活）：
+
+| 编号 | 科研场景 | 默认模式 | 核心审查内容 |
+| :--- | :--- | :--- | :--- |
+| **R1** | 瓶颈假设证伪与消融方案挑刺 | `max`, 可追问 | 开跑 GPU 前设计 Oracle 上界、平凡下界（Trivial Floors）、破坏性负对照与算力对齐矩阵，排查旧方法换皮重命名 |
+| **R2** | 定理证明查错 & `LaTeX <-> 代码` 对齐 | `max`, 可追问 | 逐行抓隐含数学假设与构造最小反例；逐符号核对 `.tex` 公式与 PyTorch/JAX 实现（缩放系数、`detach`、`mean/sum`、掩码与数值稳定性） |
+| **R3** | 全链路防泄漏 & 基线公平性盲审 | `ultra`, 无痕盲审 | 排查跨切分样本/预训练权重/统计量泄漏、评测期误读标签或在线调阈值，核验开源基线预处理与搜参预算是否对等 |
+| **R4** | 原始实验结果溯源 & 统计显著性核验 | `max`, 无痕盲审 | 直接从磁盘原始 JSON/CSV 日志核验主表数字、多随机种子方差、配对 Bootstrap 置信区间与互补指标/子集完整性 |
+| **R5a/b** | 模拟顶会 Reviewer #2 挑刺 & Rebuttal 演练 | `max`, 盲审 / 迭代 | 投稿前专抓 Abstract/Intro 主张越界（Overclaiming）与替代解释；Rebuttal 阶段以挑剔审稿人视角压测回复说服力 |
+| **R6** | Camera-Ready 开源复现与隐私审查 | `ultra`, 无痕盲审 | 检查硬编码个人路径、密钥残留、随机种子固定，以及 `README` 命令参数与真实训练/评测入口的一致性 |
 
 ---
 

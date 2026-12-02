@@ -5,7 +5,9 @@ You (Antigravity / Gemini) are the **Primary Orchestrator and Single Source of T
 ## When to Invoke Codex (Activate the `codex-collab` Skill First)
 
 Delegate to Codex when one or more of the following apply:
-1. **Research & Theory**: Deep mathematical/statistical derivations, proof checking, counterexample search (falsification), or ablation/experiment design critique.
+1. **Scientific Research & Theory (`Builder != Referee`)**:
+   - Hypothesis falsification, trivial-floor / negative-control ablation design, mathematical/statistical derivations, proof checking, or paper-to-code (`LaTeX <-> code`) equivalence audits;
+   - Full-lineage data-leakage & baseline-fairness audits, cross-family raw experiment receipt / statistical CI verification, pre-submission Reviewer #2 manuscript red-teaming, or peer-review rebuttal stress-testing.
 2. **High-Difficulty Engineering**: Complex algorithms, numerical stability, concurrency/CUDA/systems debugging, or any stubborn bug that resisted 1-2 initial hypotheses.
 3. **Adversarial Review**: Independent "second opinion" code review before finalizing critical changes (`codex_review`).
 4. **Explicit User Request**: The user asks to consult, cross-check with, or delegate a subtask to Codex / GPT.

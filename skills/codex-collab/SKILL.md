@@ -3,9 +3,11 @@ name: codex-collab
 description: >-
   Standard operating procedure for orchestrating OpenAI Codex CLI (GPT) from
   Antigravity (Gemini) via the hybrid sync/async `codex_collab` MCP bridge.
-  Activate whenever delegating research derivations, proof/experiment critique,
-  high-difficulty debugging or implementation, parallel specialist subtasks,
-  or independent adversarial code review to Codex/GPT.
+  Activate whenever delegating scientific research workflows (hypothesis
+  falsification, ablation/negative-control design, theorem proof & LaTeX-to-code
+  drift audits, anti-leakage & baseline-parity checks, cross-family statistical
+  receipt verification, Reviewer #2 manuscript red-teaming, rebuttal stress-tests),
+  high-difficulty debugging or implementation, or adversarial code review.
 ---
 
 # Codex Collaboration SOP (Gemini Orchestrator -> GPT Specialist)
@@ -77,11 +79,18 @@ The bridge hot-reads **`CODEX_DEFAULT_MODEL`** (default `gpt-6.2-astra`) and **`
 
 ## 4. Standard Collaboration Workflows
 
-### Workflow A: Research Derivation & Falsification Loop
-1. **Gemini** reads all papers, PDFs, experiment logs, and figures; extracts exact notation, assumptions, and claims.
-2. Call `codex_run(prompt=<Context Brief>, cwd=<dir>, sandbox="read-only", effort="max")` asking Codex to derive/verify the theorem or try to **falsify** the hypothesis (find counterexamples, hidden assumptions, leakage, or tighter baselines).
-3. **Gemini** audits Codex's response. If any step looks hand-wavy or a new constraint arises, call `codex_reply(thread_id=<returned thread_id>, prompt=<targeted pushback>)` instead of starting over.
-4. **Gemini** runs a quick Python numerical sanity check on key equations/bounds before presenting the final synthesis to the user.
+### Workflow A: Scientific Research Lifecycle (Read [research-playbooks.md](./references/research-playbooks.md) First!)
+Whenever the task involves academic research, papers, experiments, proofs, manuscripts, or rebuttals, **you MUST read [research-playbooks.md](./references/research-playbooks.md)** and select the matching playbook (`Builder != Referee` cross-family verification):
+
+| Research Phase | Playbook | Recommended Call | Session Mode |
+| :--- | :--- | :--- | :--- |
+| Pre-method bottleneck falsification, trivial bounds & negative-control design | **R1** | `codex_run(..., effort="max", ephemeral=false)` | Iterative (`<= 4` turns) |
+| Theorem proof verification & `LaTeX <-> PyTorch/JAX` math-code drift audit | **R2** | `codex_run(..., effort="max", ephemeral=false)` | Iterative (`<= 4` turns) + local numerical check |
+| Full-lineage anti-leakage & steelmanned baseline fairness audit | **R3** | `codex_run(..., effort="ultra", ephemeral=true)` | Blind clean-room referee |
+| Raw experiment receipt traceability & paired bootstrap CI verification | **R4** | `codex_run(..., effort="max", ephemeral=true)` | Blind clean-room referee |
+| Pre-submission top-venue Reviewer #2 / AC manuscript red-team | **R5a** | `codex_run(..., effort="max", ephemeral=true, images=[...])` | Blind clean-room referee |
+| Peer-review rebuttal stress-test & response tightening | **R5b** | `codex_run(..., effort="max", ephemeral=false)` | Iterative (`<= 4` turns) |
+| Camera-ready code & README reproducibility / privacy audit | **R6** | `codex_run(..., effort="ultra", ephemeral=true)` | Blind clean-room referee |
 
 ### Workflow B: Surgical Engineering & Bug Fixing
 1. **Default (Single-Writer)**: Gemini locates candidate files and failure repro -> calls `codex_run(..., sandbox="read-only", effort="max")` for root-cause + minimal unified diff -> Gemini checks the returned `git_context.head` against current `HEAD` before applying edits with `edit_file` and running tests/linters.
