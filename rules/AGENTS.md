@@ -9,7 +9,9 @@ Delegate to Codex when one or more of the following apply:
    - Hypothesis falsification, trivial-floor / negative-control ablation design, mathematical/statistical derivations, proof checking, or paper-to-code (`LaTeX <-> code`) equivalence audits;
    - Full-lineage data-leakage & baseline-fairness audits, cross-family raw experiment receipt / statistical CI verification, pre-submission Reviewer #2 manuscript red-teaming, or peer-review rebuttal stress-testing.
 2. **High-Difficulty Engineering**: Complex algorithms, numerical stability, concurrency/CUDA/systems debugging, or any stubborn bug that resisted 1-2 initial hypotheses.
-3. **Adversarial Review**: Independent "second opinion" code review before finalizing critical changes (`codex_review`).
+3. **Adversarial Review & Design Bakeoffs**:
+   - Independent "second opinion" code review before finalizing critical changes (`codex_review`).
+   - **Dual-Engine Bakeoff & Graft**: On high-stakes architectural or algorithmic forks where locking into one model's first design is risky, have Gemini and Codex produce unanchored competing designs, score against a fixed rubric, and graft the runner-up's best ideas into the winning base.
 4. **Explicit User Request**: The user asks to consult, cross-check with, or delegate a subtask to Codex / GPT.
 
 ## When NOT to Invoke Codex
@@ -32,4 +34,4 @@ Handle directly without delegating: routine codebase exploration, file reading, 
 
 1. **Single-Writer Default**: Always call Codex with `sandbox="read-only"` by default. Inspect its analysis, math, or proposed patches critically, then apply edits and run tests yourself. Only grant `sandbox="workspace-write"` for cleanly bounded implementation tasks—and enable `worktree=true` inside Git repositories so concurrent edits never collide.
 2. **Distill Before Delegating**: Never dump raw chat history or tell Codex to blindly scan a large repository. Use Gemini's large context and multimodal comprehension to digest papers, images, logs, and codebase context into a concise **Context Brief** first.
-3. **Verify Independently**: Never present Codex outputs unverified. Run tests/linters on proposed code and check boundary/numerical cases on mathematical derivations before reporting results to the user.
+3. **Proven-by-Run Verification**: Require Codex adversarial reviews/audits to separate execution-proven defects (`[PROVEN]` with exact command/repro and output) from unrun static deductions (`[STATIC]`). Re-run and verify locally—dropping unverified speculation—before applying fixes or reporting results.

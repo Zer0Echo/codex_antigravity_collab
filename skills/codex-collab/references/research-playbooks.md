@@ -5,8 +5,8 @@ Use these 6 structured playbooks whenever applying `codex-collab` to academic re
 ## Core Principle: Cross-Family Scientific Separation (`Builder != Referee`)
 
 When Gemini designs an architecture, writes training/evaluation scripts, or drafts manuscript claims, relying solely on a same-family model for verification risks shared blind spots. Invoke **Codex (`gpt-6.2-astra`)** as an **independent, cross-family scientific referee**:
-- For **iterative derivation / rebuttal co-design** (Playbooks R1, R2, R5b): use `ephemeral=false` so Gemini can challenge or refine steps via `codex_reply` (`<= 4` turns).
-- For **blind pre-evaluation / pre-submission referee audits** (Playbooks R3, R4, R5a, R6): use **`ephemeral=true`** so every audit runs in a clean, unconditioned context free of prior narrative bias.
+- For **iterative derivation / rebuttal co-design** (Playbooks R1, R2, R5b): use `ephemeral=false` so Gemini can challenge or refine steps via `codex_reply` (`<= 4` turns). When facing an open-ended modeling or objective-function design fork in R1/R2, apply **Dual-Engine Bakeoff & Graft** (`SKILL.md` Workflow D): draft Gemini's formulation unanchored alongside Codex's, score against theoretical/empirical criteria, and graft the strongest mechanism into the cleaner base.
+- For **blind pre-evaluation / pre-submission referee audits** (Playbooks R3, R4, R5a, R6): use **`ephemeral=true`** so every audit runs in a clean, unconditioned context free of prior narrative bias, and enforce **`Proven-by-Run`** discipline (`[PROVEN]` via read-only probe/counterexample/receipt check vs. `[STATIC]`, dropping unverified speculation).
 
 ---
 

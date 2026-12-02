@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 SERVER_NAME = "codex-collab-bridge"
-SERVER_VERSION = "1.4.0"
+SERVER_VERSION = "1.5.0"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 SUPPORTED_PROTOCOL_VERSIONS = (
@@ -1905,6 +1905,9 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
             f"Do NOT modify any files.\n"
             f"Prioritize concrete bugs, numerical/statistical/data-leakage errors, edge cases, "
             f"race conditions, security risks, and regressions over style nitpicks.\n"
+            f"Prove each finding with a read-only probe, counterexample, or command output against the real code "
+            f"whenever possible: tag verified defects `[PROVEN]` (with exact command + observed vs expected output) "
+            f"and unrun deductions `[STATIC]`; omit speculative style or hypothetical future-change noise.\n"
             f"Cite exact file paths and line numbers for every finding, ranked by severity.\n\n"
             f"Specific review focus from orchestrator:\n{custom_prompt}\n"
         )

@@ -1,7 +1,7 @@
 # Codex Antigravity Collab (`codex-collab`)
 
 > **Gemini 负责全局理解与总控，GPT (Codex) 负责深度科研推导、跨模型家族独立审稿、硬核工程攻坚与对抗评审。**  
-> A zero-dependency, security-hardened **Google Antigravity** plugin (`v1.4.0`) that orchestrates **OpenAI Codex CLI** (`>= 0.154.0`) through a hybrid sync/async MCP stdio bridge.
+> A zero-dependency, security-hardened **Google Antigravity** plugin (`v1.5.0`) that orchestrates **OpenAI Codex CLI** (`>= 0.154.0`) through a hybrid sync/async MCP stdio bridge.
 
 ---
 
@@ -143,7 +143,9 @@ EOF
 1. **`max` vs `ultra` 分工**：追求单点极致思考深度（定理推导、反例挑刺、疑难 Bug、对抗评审）用 **`max`**；追求跨模块架构综合与 Codex 内部自动子任务拆解协同用 **`ultra`**。
 2. **按专题隔离会话（`<= 4` 轮护栏）**：同一具体子问题追问走 `codex_reply`（持久化记录于 `threads.json`，达到第 4 轮自动返回 `session_notice` 预警）；换子问题、代码大改后、或做独立评审一律新开会话。
 3. **折中留痕策略**：`codex_run` 默认保留会话（支持多轮 `reply` 及在 Codex Desktop 查看）；`codex_review` 默认开启 `--ephemeral` 无痕运行，不刷屏客户端侧边栏。
-4. **单写者与基准核验**：默认 `sandbox="read-only"`，返回结果自带 `git_context`（`head` SHA 与 `dirty` 状态），方便 Gemini 应用补丁前校验代码基准未漂移。
+4. **单写者与基准核验**：默认 `sandbox="read-only"`，返回结果自带 `git_context`（`head` SHA），方便 Gemini 应用补丁前校验代码基准未漂移。
+5. **实证复现优先（`Proven-by-Run`）**：对抗式审查强制区分已跑通复现/反例命令的真故障（`[PROVEN]`）与静态推断（`[STATIC]`），由 Gemini 本地复跑核实后过滤误报噪音。
+6. **双核同题竞技与择优嫁接（`Bakeoff & Graft`）**：面对关键算法或架构路线分叉时，Gemini 与 Codex 无锚定背靠背独立出方案，按预设量化标准选出最佳底座（Base），再将另一方案最强的 1–2 个设计点手工融合验证。
 
 ---
 

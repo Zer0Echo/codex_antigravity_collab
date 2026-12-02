@@ -96,17 +96,20 @@ Whenever the task involves academic research, papers, experiments, proofs, manus
 1. **Default (Single-Writer)**: Gemini locates candidate files and failure repro -> calls `codex_run(..., sandbox="read-only", effort="max")` for root-cause + minimal unified diff -> Gemini checks the returned `git_context.head` against current `HEAD` before applying edits with `edit_file` and running tests/linters.
 2. **Delegated Heavy Write (Worktree-Isolated)**: For large self-contained implementations in a Git repo, call `codex_run(..., sandbox="workspace-write", worktree=true, effort="ultra")` and ask Codex to report its worktree path/branch, changed files, and test output. Afterward, Gemini inspects `git diff` in `worktree_path`, verifies tests, and merges cleanly.
 
-### Workflow C: Independent Adversarial Code Review
-1. Before finalizing a major feature or experiment pipeline, call:
-   - `codex_review(cwd=<repo>, scope="uncommitted", effort="max")` (or `scope="base", base_branch="main"`).
-   - Add `prompt="..."` whenever you want targeted scrutiny (e.g., "Check for train/test leakage, gradient detachment bugs, and race conditions").
-2. Gemini evaluates every finding independently, discards false positives with evidence, fixes valid issues, and re-runs tests.
+### Workflow C: Adversarial Interrogation (`Proven-by-Run` Review Standard)
+1. Before finalizing a major feature, refactor, or experiment pipeline, call `codex_review(cwd=<repo>, scope="uncommitted", effort="max")` (or `scope="base", base_branch="main"`), adding `prompt="..."` to require execution-backed proof:
+   - Instruct Codex to probe real code paths in read-only mode and label each finding **`[PROVEN]`** (exact command/counterexample + observed output vs. expected intent) or **`[STATIC]`** (unrun deduction, only when execution is impossible), omitting speculative style/future-change noise.
+2. **Gemini Re-Verification**: Re-run every `[PROVEN]` repro command locally, check any `[STATIC]` claim against actual code/tests, discard unverified false positives, fix confirmed defects, and re-verify.
 
-### Workflow D: Parallel Multi-Angle Fan-Out
-When a complex problem benefits from simultaneous independent analyses:
-1. Call `codex_run(..., wait_seconds=0)` for each angle in parallel (capturing `job_id`s).
-2. Continue local Gemini work or call `codex_wait(job_id=..., timeout_seconds=120)` to collect results as they finish.
-3. Synthesize and resolve contradictions in one unified answer.
+### Workflow D: Dual-Engine Bakeoff & Graft (`Gemini vs. Codex Arena`)
+Use when a non-trivial algorithm, mathematical formulation, or system architecture has multiple viable shapes and locking in a single model's first attempt risks local optima:
+1. **Frame & Rubric**: Define the exact target artifact and **3–5 concrete, testable evaluation criteria** (e.g., asymptotic complexity, invariants preserved, API simplicity, edge-case coverage) *before* generating solutions.
+2. **Unanchored Parallel Proposals**:
+   - Dispatch `codex_run(..., effort="max" or "ultra", wait_seconds=0)` with *only* the neutral problem Context Brief (never include Gemini's own draft, so Codex explores an independent basin; use `worktree=true` if prototyping runnable code).
+   - While Codex runs in the background, **Gemini** independently designs/prototypes its own candidate solution, then collects Codex's candidate via `codex_wait`.
+3. **Rubric Scoring & Base Selection**: Score both candidates criterion-by-criterion against the rubric. Pick the cleaner, more extensible candidate as the **Base** (preferring smaller surface area / simpler invariants on ties).
+4. **First-Principles Graft & Verify**: Inspect the runner-up once more for its **1–2 strongest insights, proofs, or edge-case guards**, fold them into the Base coherently by hand (never mechanical copy-paste), and prove the merged artifact with tests or benchmarks.
+   *(Note: `wait_seconds=0` can also be used to fan out multiple specialized Codex jobs across orthogonal sub-problems in parallel.)*
 
 ---
 

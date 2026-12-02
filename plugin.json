@@ -1,7 +1,7 @@
 {
   "name": "codex-collab",
   "displayName": "Codex Collab (Gemini + GPT Hybrid)",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Orchestrate OpenAI Codex CLI (GPT) from Google Antigravity (Gemini) via a zero-dependency hybrid MCP bridge for scientific research (hypothesis falsification, LaTeX-code proof audits, anti-leakage refereeing, Reviewer #2 red-teaming), tough engineering, and adversarial code review.",
   "author": {
     "name": "Zer0Echo",
