@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 SERVER_NAME = "codex-collab-bridge"
-SERVER_VERSION = "1.5.0"
+SERVER_VERSION = "1.5.1"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 
 SUPPORTED_PROTOCOL_VERSIONS = (

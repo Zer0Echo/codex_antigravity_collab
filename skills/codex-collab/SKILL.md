@@ -73,7 +73,7 @@ The bridge hot-reads **`CODEX_DEFAULT_MODEL`** (default `gpt-6.2-astra`) and **`
 | Large self-contained multi-file implementation by Codex | `codex_run`, `sandbox="workspace-write"`, `worktree=true` | *(omit -> default)* | **`ultra`** | `110` (then `codex_wait`) |
 | Only when user explicitly asks for fast/lightweight check | `codex_run`, `sandbox="read-only"` | `gpt-6.2-sol` (optional) | `medium` / `high` | `60` |
 
-> **Note on flag constraints**: Codex CLI forbids combining `worktree=true` with `ephemeral=true`, and `codex_reply` inherits an existing thread's worktree automatically (do not pass `worktree=true` or `cwd` on `codex_reply` unless overriding).
+> **Note on flag constraints & probes**: Codex CLI forbids combining `worktree=true` with `ephemeral=true`, and `codex_reply` inherits an existing thread's worktree automatically (do not pass `worktree=true` or `cwd` on `codex_reply` unless overriding). On `max`/`ultra` mathematical or numerical tasks, allow Codex to run quick read-only `python3 -c` probes (`sandbox="read-only"` already prevents file writes)—forbidding shell probes forces slow mental-arithmetic stalls.
 
 ---
 

@@ -1,7 +1,7 @@
 {
   "name": "codex-collab",
   "displayName": "Codex Collab (Gemini + GPT Hybrid)",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Orchestrate OpenAI Codex CLI (GPT) from Google Antigravity (Gemini) via a zero-dependency hybrid MCP bridge for scientific research (hypothesis falsification, LaTeX-code proof audits, anti-leakage refereeing, Reviewer #2 red-teaming), tough engineering, and adversarial code review.",
   "author": {
     "name": "Zer0Echo",
@@ -10,8 +10,8 @@
   "homepage": "https://github.com/Zer0Echo/codex_antigravity_collab",
   "repository": "https://github.com/Zer0Echo/codex_antigravity_collab",
   "suggestedPrompts": [
-    "先对齐当前论文 .tex 公式与代码实现，再调用 Codex 逐项核查定理证明与公式-代码偏差",
-    "针对当前实验管线与测试集，调用 Codex 做盲审式全链路数据防泄漏与基线公平性审计",
-    "模拟顶会 Reviewer #2，调用 Codex 对当前论文初稿做主张越界与实验漏洞挑刺"
+    "Align the equations in our .tex manuscript with the codebase, then invoke Codex to audit theorem proofs and math-to-code drift",
+    "Run a blind, clean-room Codex audit on our data pipeline and evaluation scripts for data leakage and baseline parity",
+    "Review uncommitted Git changes with Codex using the Proven-by-Run standard and verify every finding locally"
   ]
 }
