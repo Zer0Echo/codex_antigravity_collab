@@ -1,47 +1,321 @@
 #!/usr/bin/env python3
-"""Zero-dependency Hybrid Sync/Async MCP Stdio Bridge for OpenAI Codex CLI.
+"""Zero-dependency Hardened Hybrid Sync/Async MCP Stdio Bridge for OpenAI Codex CLI (v1.3.0).
 
 Exposes Codex CLI (`codex exec`, `codex exec resume`, `codex exec review`) as an
-MCP server for Antigravity (Gemini) using Python 3.9+ standard library only.
-
-Key design goals:
-- Compatible with Codex CLI >= 0.154 (where `codex mcp-server` was removed).
-- Hybrid execution: `codex_run`, `codex_reply`, and `codex_review` wait up to
-  `wait_seconds` (default 90s) for completion; if Codex is still reasoning, they
-  gracefully hand back a `job_id` + live progress without killing the task or
-  tripping MCP client timeouts.
-- Concurrent-safe: handles parallel tool calls via worker threads + stdout lock.
-- Crash-resilient: persists job metadata, prompt, JSONL events, stderr, and
-  final output under `~/.gemini/codex-collab-jobs/<job_id>/`.
+MCP server for Google Antigravity (Gemini) using Python 3.9+ standard library only.
 """
 
 from __future__ import annotations
 
+import collections
+import fcntl
 import glob
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 SERVER_NAME = "codex-collab-bridge"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+SUPPORTED_PROTOCOL_VERSIONS = (
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+FALLBACK_PROTOCOL_VERSION = "2025-03-26"
+
+VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+TERMINAL_STATUSES = ("completed", "failed", "cancelled", "exited_unknown")
+DEFINITIVE_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
+
+KNOWN_JOB_FILES: Set[str] = {
+    "meta.json",
+    ".meta.lock",
+    "prompt.txt",
+    "events.jsonl",
+    "stderr.log",
+    "last_message.md",
+    "output_schema.json",
+}
+KNOWN_STATE_FILES: Set[str] = {
+    "threads.json",
+    ".threads.json.lock",
+    "requests.json",
+    ".requests.json.lock",
+}
+ALLOWED_REVIEW_KEYS: Set[str] = {
+    "cwd",
+    "scope",
+    "base_branch",
+    "commit_sha",
+    "title",
+    "prompt",
+    "effort",
+    "model",
+    "ephemeral",
+    "wait_seconds",
+    "request_id",
+}
+
+DEFAULT_WAIT_SECONDS = 110
+MAX_WAIT_SECONDS = 150
+CLIENT_DEADLINE_SECONDS = 175.0
+DELIVERY_RESERVE_SECONDS = 5.0
+MAX_INLINE_OUTPUT_CHARS = 60000
+MAX_CONCURRENT_RUNNING = 8
+MAX_TRACKED_THREADS = 500
+MAX_FILE_CHANGES = 200
+
+JOB_ID_RE = re.compile(r"^[a-z]+-\d{8}-\d{6}-[0-9a-f]{6,32}$")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+WORKTREE_PATH_RE = re.compile(r"(/[^\s\"'`]+/worktrees/[^\s\"'`]+)")
+
+STATE_DIR = Path(
+    os.environ.get(
+        "CODEX_BRIDGE_STATE_DIR",
+        os.path.expanduser("~/.gemini/codex-collab-jobs"),
+    )
+).resolve()
+
+STDOUT_LOCK = threading.Lock()
+JOBS_LOCK = threading.Lock()
+META_LOCK = threading.Lock()
+REGISTRY_LOCK = threading.Lock()
+CANCELLED_REQ_LOCK = threading.Lock()
+
+RESERVED_LAUNCH_SLOTS = 0
 
 
-def resolve_codex_bin() -> str:
-    """Auto-discover the `codex` CLI binary across macOS (Homebrew/Intel) and Linux
-    (npm-global, nvm, volta, fnm, cargo, local/bin), honoring CODEX_BIN if set."""
-    explicit = os.environ.get("CODEX_BIN", "").strip()
+class RequestWaitContext:
+    """Tracks an in-flight MCP request so `notifications/cancelled` can wake waiters early."""
+
+    def __init__(self, req_id: Any, started_mono: float):
+        self.req_id = req_id
+        self.started_mono = started_mono
+        self.cancel_event = threading.Event()
+
+
+class LiveJob:
+    """In-memory handle for a child Codex process owned by this bridge instance."""
+
+    def __init__(self, job_id: str, proc: subprocess.Popen[bytes], done_event: threading.Event):
+        self.job_id = job_id
+        self.proc = proc
+        self.done_event = done_event
+        self.signal_lock = threading.Lock()
+        self.waiters = 0
+        self.cancel_requested = False
+        self.published_thread_id: Optional[str] = None
+        self.final_snapshot: Optional[Dict[str, Any]] = None
+
+
+LIVE_JOBS: Dict[str, LiveJob] = {}
+IN_FLIGHT_REQUESTS: Dict[str, RequestWaitContext] = {}
+
+
+def log_err(msg: str) -> None:
+    try:
+        sys.stderr.write(f"[{SERVER_NAME}] {msg}\n")
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Private Filesystem & Locking Primitives
+# ---------------------------------------------------------------------------
+
+def ensure_private_dir(path: Path, verify_state_root: bool = False) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"Refusing symlinked state directory: {path}")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    if verify_state_root:
+        st = path.stat()
+        if st.st_uid != os.geteuid():
+            raise RuntimeError(f"State directory {path} is not owned by current user (uid={os.geteuid()})")
+        if stat.S_IMODE(st.st_mode) & 0o077:
+            raise RuntimeError(f"State directory {path} has insecure permissions: {oct(stat.S_IMODE(st.st_mode))}")
+
+
+def tighten_existing_state_permissions() -> None:
+    """Restrict permissions strictly on bridge-owned artifacts inside STATE_DIR."""
+    ensure_private_dir(STATE_DIR, verify_state_root=True)
+    for entry in STATE_DIR.iterdir():
+        if entry.is_symlink():
+            continue
+        if entry.is_dir() and JOB_ID_RE.match(entry.name):
+            try:
+                os.chmod(entry, 0o700)
+            except OSError:
+                pass
+            for child in entry.iterdir():
+                if child.is_file() and not child.is_symlink() and child.name in KNOWN_JOB_FILES:
+                    try:
+                        os.chmod(child, 0o600)
+                    except OSError:
+                        pass
+        elif entry.is_file() and entry.name in KNOWN_STATE_FILES:
+            try:
+                os.chmod(entry, 0o600)
+            except OSError:
+                pass
+
+
+def write_private_text(path: Path, content: str) -> None:
+    ensure_private_dir(path.parent)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
+    ensure_private_dir(path.parent)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:6]}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def read_json_optional(path: Path) -> Optional[Dict[str, Any]]:
+    if not path.exists():
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def read_json_strict_if_exists(path: Path) -> Dict[str, Any]:
+    """Return `{}` only when `path` does not exist; raise if an existing file is corrupt/unreadable."""
+    if not path.exists():
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        obj = json.load(f)
+    if not isinstance(obj, dict):
+        raise RuntimeError(f"Expected JSON object in {path}")
+    return obj
+
+
+def with_file_lock(lock_path: Path, fn: Callable[[], Any]) -> Any:
+    ensure_private_dir(lock_path.parent)
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            return fn()
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def update_job_meta(job_dir: Path, mutator: Callable[[Dict[str, Any]], None]) -> Dict[str, Any]:
+    meta_path = job_dir / "meta.json"
+    lock_path = job_dir / ".meta.lock"
+
+    def _locked() -> Dict[str, Any]:
+        cur = read_json_optional(meta_path) or {}
+        mutator(cur)
+        atomic_write_json(meta_path, cur)
+        return cur
+
+    with META_LOCK:
+        return with_file_lock(lock_path, _locked)
+
+
+# ---------------------------------------------------------------------------
+# Configuration & Secret Dotenv Loading
+# ---------------------------------------------------------------------------
+
+def parse_dotenv_file(path: Path) -> Dict[str, str]:
+    """Parse standard KEY=VALUE lines (supporting single/double quotes and inline `#` comments)."""
+    if not path.exists():
+        return {}
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"Refusing non-regular dotenv file: {path}")
+
+    text = path.read_text(encoding="utf-8")
+    out: Dict[str, str] = {}
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        if "=" not in line:
+            raise ValueError(f"Invalid dotenv syntax in {path}:{lineno}")
+        k, rhs = line.split("=", 1)
+        k = k.strip()
+        if not ENV_KEY_RE.match(k):
+            raise ValueError(f"Invalid dotenv variable name '{k}' in {path}:{lineno}")
+        rhs = rhs.strip()
+        if not rhs:
+            out[k] = ""
+            continue
+        if rhs[0] in ("'", '"'):
+            tokens = shlex.split(rhs, comments=True, posix=True)
+            out[k] = tokens[0] if tokens else ""
+        else:
+            # Strip unquoted `# ...` inline comments preceded by whitespace
+            val_parts = re.split(r"\s+#", rhs, maxsplit=1)
+            out[k] = val_parts[0].strip()
+    return out
+
+
+def load_local_dotenv() -> Dict[str, str]:
+    merged: Dict[str, str] = {}
+    user_env = Path(os.path.expanduser("~/.gemini/codex-collab.env"))
+    plugin_env = PLUGIN_ROOT / ".env"
+    merged.update(parse_dotenv_file(user_env))
+    merged.update(parse_dotenv_file(plugin_env))
+    return merged
+
+
+def resolve_codex_bin(explicit_hint: Optional[str] = None) -> str:
+    """Resolve `codex` CLI binary. Fails fast if an explicit setting is invalid."""
+    explicit = (explicit_hint if explicit_hint is not None else os.environ.get("CODEX_BIN", "")).strip()
     if explicit:
         expanded = os.path.expanduser(explicit)
-        if os.path.isfile(expanded) and os.access(expanded, os.X_OK):
-            return expanded
+        if not os.path.isfile(expanded) or not os.access(expanded, os.X_OK):
+            raise ValueError(f"Configured CODEX_BIN is missing or not executable: {expanded}")
+        return expanded
 
     home = os.path.expanduser("~")
     candidate_dirs: List[str] = [p for p in os.environ.get("PATH", "").split(":") if p]
@@ -58,96 +332,118 @@ def resolve_codex_bin() -> str:
         ]
     )
     nvm_bins = sorted(glob.glob(os.path.join(home, ".nvm", "versions", "node", "*", "bin")), reverse=True)
+    fnm_bins = sorted(
+        glob.glob(os.path.join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin")),
+        reverse=True,
+    )
     candidate_dirs.extend(nvm_bins)
+    candidate_dirs.extend(fnm_bins)
 
-    seen = set()
-    deduped = []
+    seen: Set[str] = set()
+    deduped: List[str] = []
     for d in candidate_dirs:
         if d and d not in seen:
             seen.add(d)
             deduped.append(d)
 
     found = shutil.which("codex", path=":".join(deduped))
-    if found:
-        return found
-    return explicit or "/opt/homebrew/bin/codex"
+    if not found:
+        raise ValueError(
+            "Could not find `codex` executable on PATH or standard install locations. "
+            "Install `@openai/codex` or set CODEX_BIN in mcp_config.json."
+        )
+    return found
 
 
-DEFAULT_CODEX_BIN = resolve_codex_bin()
-DEFAULT_MODEL = os.environ.get("CODEX_DEFAULT_MODEL", "").strip() or None
+DEFAULT_MODEL_ENV = os.environ.get("CODEX_DEFAULT_MODEL", "").strip() or None
 _RAW_DEFAULT_EFFORT = os.environ.get("CODEX_DEFAULT_EFFORT", "max").strip().lower()
+DEFAULT_EFFORT = _RAW_DEFAULT_EFFORT if _RAW_DEFAULT_EFFORT in VALID_EFFORTS else "max"
 try:
     DEFAULT_MAX_JOBS = max(1, int(os.environ.get("CODEX_MAX_JOBS", "100")))
 except ValueError:
     DEFAULT_MAX_JOBS = 100
-STATE_DIR = Path(
-    os.environ.get(
-        "CODEX_BRIDGE_STATE_DIR",
-        os.path.expanduser("~/.gemini/codex-collab-jobs"),
+
+
+def get_live_defaults() -> Tuple[str, Optional[str], str, int, Dict[str, str]]:
+    cfg_override = os.environ.get("CODEX_MCP_CONFIG_PATH", "").strip()
+    cfg_path = Path(cfg_override) if cfg_override else (PLUGIN_ROOT / "mcp_config.json")
+    cfg = read_json_strict_if_exists(cfg_path)
+    srv_env = (((cfg.get("mcpServers") or {}).get("codex_collab") or {}).get("env")) or {}
+    dotenv = load_local_dotenv()
+
+    explicit_bin_raw = dotenv.get("CODEX_BIN") or srv_env.get("CODEX_BIN") or os.environ.get("CODEX_BIN")
+    explicit_bin = str(explicit_bin_raw).strip() if explicit_bin_raw is not None else ""
+    codex_bin = resolve_codex_bin(explicit_bin if explicit_bin else "")
+
+    model = (
+        str(dotenv.get("CODEX_DEFAULT_MODEL") or srv_env.get("CODEX_DEFAULT_MODEL") or "").strip()
+        or DEFAULT_MODEL_ENV
     )
-)
+    eff = (
+        str(dotenv.get("CODEX_DEFAULT_EFFORT") or srv_env.get("CODEX_DEFAULT_EFFORT") or "").strip().lower()
+        or DEFAULT_EFFORT
+    )
+    if eff not in VALID_EFFORTS:
+        eff = DEFAULT_EFFORT
 
-VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
-VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
-DEFAULT_EFFORT = _RAW_DEFAULT_EFFORT if _RAW_DEFAULT_EFFORT in VALID_EFFORTS else "max"
-DEFAULT_WAIT_SECONDS = 120
-MAX_WAIT_SECONDS = 180
-MAX_INLINE_OUTPUT_CHARS = 60000
-
-STDOUT_LOCK = threading.Lock()
-JOBS_LOCK = threading.Lock()
-
-
-class LiveJob:
-    """In-memory handle for a job spawned by this server process."""
-
-    def __init__(self, job_id: str, proc: subprocess.Popen[bytes], done_event: threading.Event):
-        self.job_id = job_id
-        self.proc = proc
-        self.done_event = done_event
-
-
-LIVE_JOBS: Dict[str, LiveJob] = {}
-
-
-def log_err(msg: str) -> None:
-    sys.stderr.write(f"[{SERVER_NAME}] {msg}\n")
-    sys.stderr.flush()
-
-
-def send_jsonrpc(payload: Dict[str, Any]) -> None:
-    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
-    with STDOUT_LOCK:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-
-
-def send_result(req_id: Any, result: Dict[str, Any]) -> None:
-    send_jsonrpc({"jsonrpc": "2.0", "id": req_id, "result": result})
-
-
-def send_error(req_id: Any, code: int, message: str, data: Any = None) -> None:
-    err: Dict[str, Any] = {"code": code, "message": message}
-    if data is not None:
-        err["data"] = data
-    send_jsonrpc({"jsonrpc": "2.0", "id": req_id, "error": err})
-
-
-def atomic_write_json(path: Path, data: Dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + f".{os.getpid()}.{threading.get_ident()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
-
-
-def read_json(path: Path) -> Optional[Dict[str, Any]]:
+    raw_max = dotenv.get("CODEX_MAX_JOBS") or srv_env.get("CODEX_MAX_JOBS") or DEFAULT_MAX_JOBS
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return None
+        max_jobs = max(1, int(raw_max))
+    except (TypeError, ValueError):
+        max_jobs = DEFAULT_MAX_JOBS
 
+    secret_env: Dict[str, str] = {}
+    for secret_key in ("CODEX_API_KEY", "OPENAI_API_KEY"):
+        if dotenv.get(secret_key):
+            secret_env[secret_key] = dotenv[secret_key]
+
+    return codex_bin, model, eff, max_jobs, secret_env
+
+
+def build_child_env(codex_bin: str, secret_env: Dict[str, str]) -> Dict[str, str]:
+    env = os.environ.copy()
+    env.update(secret_env)
+
+    bin_path = Path(codex_bin)
+    priority_dirs = [
+        str(bin_path.parent),
+        str(bin_path.resolve().parent),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    existing_parts = [p for p in env.get("PATH", "").split(":") if p]
+    merged_parts: List[str] = []
+    seen: Set[str] = set()
+    for p in priority_dirs + existing_parts + ["/usr/bin", "/bin"]:
+        if p and p not in seen:
+            seen.add(p)
+            merged_parts.append(p)
+    env["PATH"] = ":".join(merged_parts)
+    env["NO_COLOR"] = "1"
+    if env.get("TERM", "") in ("", "dumb"):
+        env["TERM"] = "xterm-256color"
+    return env
+
+
+def resolve_job_dir(job_id: str) -> Path:
+    jid = (job_id or "").strip()
+    if not jid or not JOB_ID_RE.match(jid):
+        raise ValueError(f"Invalid job_id format: {job_id!r}")
+    ensure_private_dir(STATE_DIR, verify_state_root=True)
+    candidate = STATE_DIR / jid
+    if not candidate.exists():
+        raise ValueError(f"Unknown job_id: {jid}")
+    if candidate.is_symlink() or not candidate.is_dir():
+        raise ValueError(f"Invalid job directory for job_id: {jid}")
+    resolved = candidate.resolve()
+    if resolved.parent != STATE_DIR:
+        raise ValueError(f"Job path escaped state root: {jid}")
+    return resolved
+
+
+# ---------------------------------------------------------------------------
+# Pure-Plumbing Git Context & Process Identity Verification
+# ---------------------------------------------------------------------------
 
 def is_git_repo(path: Path) -> bool:
     cur = path.resolve()
@@ -159,31 +455,330 @@ def is_git_repo(path: Path) -> bool:
         cur = cur.parent
 
 
-def is_pid_alive(pid: Optional[int]) -> bool:
+def capture_git_context(cwd: Path, base_branch: Optional[str] = None, require_merge_base: bool = False) -> Optional[Dict[str, Any]]:
+    """Use pure read-only Git plumbing (`rev-parse`, `merge-base`) with fsmonitor disabled
+    so repository-configured working-tree hooks/filters never execute in the MCP host."""
+    if not is_git_repo(cwd):
+        return None
+    git_bin = shutil.which("git", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin") or "git"
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    base_cmd = [git_bin, "-c", "core.fsmonitor=false", "-C", str(cwd)]
+    ctx: Dict[str, Any] = {}
+    try:
+        r_head = subprocess.run(base_cmd + ["rev-parse", "--verify", "HEAD"], capture_output=True, text=True, timeout=3, env=env)
+        if r_head.returncode == 0 and r_head.stdout.strip():
+            ctx["head"] = r_head.stdout.strip()
+        r_top = subprocess.run(base_cmd + ["rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=3, env=env)
+        if r_top.returncode == 0 and r_top.stdout.strip():
+            ctx["repo_root"] = r_top.stdout.strip()
+    except Exception:
+        pass
+
+    if base_branch:
+        r_mb = subprocess.run(
+            base_cmd + ["merge-base", "HEAD", base_branch],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            env=env,
+        )
+        mb = r_mb.stdout.strip() if r_mb.returncode == 0 else ""
+        if not mb and require_merge_base:
+            err_detail = (r_mb.stderr or "").strip() or f"no merge-base between HEAD and '{base_branch}'"
+            raise ValueError(f"Cannot resolve base_branch '{base_branch}': {err_detail}")
+        if mb:
+            ctx["merge_base"] = mb
+
+    return ctx or None
+
+
+def get_process_identity(pid: Optional[int]) -> Tuple[str, Optional[str]]:
+    """Inspect a PID safely.
+
+    Returns `(state, signature)` where `state` is:
+    - `'dead'`: confirmed exited (`ProcessLookupError`)
+    - `'alive'`: running, with `signature = '<lstart>|<command>'` when `ps` succeeds
+    - `'unknown'`: `ps` failed while PID still exists
+    """
     if not pid or pid <= 0:
-        return False
+        return ("dead", None)
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
-        return False
+        return ("dead", None)
     except PermissionError:
-        return True
+        return ("unknown", None)
     except OSError:
-        return False
+        return ("dead", None)
+
+    try:
+        res = subprocess.run(
+            ["/bin/ps", "-p", str(pid), "-o", "lstart=,command="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode != 0:
+            # Re-check if it exited right between kill(0) and ps
+            try:
+                os.kill(pid, 0)
+                return ("unknown", None)
+            except ProcessLookupError:
+                return ("dead", None)
+        line = " ".join(res.stdout.strip().split())
+        if not line:
+            return ("dead", None)
+        return ("alive", line)
+    except Exception:
+        return ("unknown", None)
 
 
-def build_child_env() -> Dict[str, str]:
-    env = os.environ.copy()
-    path_parts = [p for p in env.get("PATH", "").split(":") if p]
-    for needed in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"):
-        if needed not in path_parts:
-            path_parts.insert(0, needed)
-    env["PATH"] = ":".join(path_parts)
-    env["NO_COLOR"] = "1"
-    if env.get("TERM", "") in ("", "dumb"):
-        env["TERM"] = "xterm-256color"
-    return env
+def check_recorded_process_state(pid: Optional[int], expected_sig: Optional[str]) -> str:
+    """Compare live process identity against recorded signature (`'match'`, `'dead'`, or `'unknown'`)."""
+    state, live_sig = get_process_identity(pid)
+    if state == "dead":
+        return "dead"
+    if state == "unknown" or not live_sig:
+        return "unknown"
+    if expected_sig:
+        # Different start time / command means OS recycled the PID -> original process is dead!
+        return "match" if live_sig == expected_sig else "dead"
+    return "match" if "codex" in live_sig.lower() else "dead"
+
+
+# ---------------------------------------------------------------------------
+# Persistent Thread & Request Idempotency Registries
+# ---------------------------------------------------------------------------
+
+def _with_registry(filename: str, fn: Callable[[Dict[str, Any]], Tuple[Any, bool]]) -> Any:
+    ensure_private_dir(STATE_DIR, verify_state_root=True)
+    reg_path = STATE_DIR / filename
+    lock_path = STATE_DIR / f".{filename}.lock"
+
+    def _locked() -> Any:
+        data = read_json_strict_if_exists(reg_path)
+        result, dirty = fn(data)
+        if dirty:
+            atomic_write_json(reg_path, data)
+        return result
+
+    with REGISTRY_LOCK:
+        return with_file_lock(lock_path, _locked)
+
+
+def claim_or_prepare_reply_turn(
+    thread_id: str,
+    new_job_id: str,
+    caller_supplied_cwd: bool,
+) -> Dict[str, Any]:
+    """Atomically validate thread state, block competing active turns, increment turn_index,
+    and reserve `active_job_id = new_job_id` under one registry lock."""
+
+    def _tx(data: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        rec = data.get(thread_id)
+        if not isinstance(rec, dict):
+            # Fallback scan for pre-v1.3 jobs
+            if STATE_DIR.exists():
+                dirs = sorted(
+                    (
+                        p
+                        for p in STATE_DIR.iterdir()
+                        if p.is_dir() and not p.is_symlink() and JOB_ID_RE.match(p.name) and (p / "meta.json").exists()
+                    ),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for d in dirs[:100]:
+                    meta = read_json_optional(d / "meta.json")
+                    if meta and meta.get("thread_id") == thread_id:
+                        rec = {
+                            "thread_id": thread_id,
+                            "origin_cwd": meta.get("cwd"),
+                            "worktree": bool(meta.get("worktree", False)),
+                            "worktree_path": meta.get("worktree_path"),
+                            "ephemeral": bool(meta.get("ephemeral", False)),
+                            "model": meta.get("model"),
+                            "effort": meta.get("effort"),
+                            "turn_index": int(meta.get("turn_index") or 1),
+                            "active_job_id": d.name if meta.get("status") in ("starting", "running") else None,
+                            "updated_at": time.time(),
+                        }
+                        break
+
+        if isinstance(rec, dict):
+            if rec.get("ephemeral"):
+                raise ValueError(
+                    f"Thread {thread_id} was started with ephemeral=true and was not persisted to ~/.codex; "
+                    "start a fresh codex_run call with distilled context instead."
+                )
+            active_jid = rec.get("active_job_id")
+            if active_jid and str(active_jid) != new_job_id:
+                active_dir = STATE_DIR / str(active_jid)
+                active_meta = read_json_optional(active_dir / "meta.json") or {}
+                if active_meta.get("status") in ("starting", "running"):
+                    with JOBS_LOCK:
+                        in_mem = str(active_jid) in LIVE_JOBS
+                    proc_state = check_recorded_process_state(active_meta.get("pid"), active_meta.get("proc_sig"))
+                    starting_recent = (
+                        active_meta.get("status") == "starting"
+                        and (time.time() - float(active_meta.get("created_at") or 0.0)) < 30.0
+                    )
+                    if in_mem or proc_state in ("match", "unknown") or starting_recent:
+                        raise ValueError(
+                            f"Thread {thread_id} already has an active turn running (job_id={active_jid}). "
+                            f"Call codex_wait(job_id='{active_jid}') before sending another reply."
+                        )
+
+            next_turn = int(rec.get("turn_index") or 1) + 1
+            updated = dict(rec)
+            updated["turn_index"] = next_turn
+            updated["active_job_id"] = new_job_id
+            if caller_supplied_cwd:
+                updated["worktree"] = False
+                updated["worktree_path"] = None
+            updated["updated_at"] = time.time()
+            data[thread_id] = updated
+            return updated, True
+
+        fresh = {
+            "thread_id": thread_id,
+            "turn_index": 2,
+            "ephemeral": False,
+            "worktree": False,
+            "worktree_path": None,
+            "active_job_id": new_job_id,
+            "updated_at": time.time(),
+        }
+        data[thread_id] = fresh
+        return fresh, True
+
+    return _with_registry("threads.json", _tx)
+
+
+def upsert_thread_record(
+    thread_id: str,
+    updates: Dict[str, Any],
+    *,
+    expected_owner_job_id: Optional[str] = None,
+    clear_keys: Tuple[str, ...] = (),
+) -> None:
+    if not thread_id:
+        return
+
+    def _tx(data: Dict[str, Any]) -> Tuple[None, bool]:
+        rec = dict(data.get(thread_id) or {"thread_id": thread_id})
+        for k, v in updates.items():
+            if k == "active_job_id" and v is None and expected_owner_job_id is not None:
+                if rec.get("active_job_id") != expected_owner_job_id:
+                    continue
+                rec["active_job_id"] = None
+            elif v is not None:
+                rec[k] = v
+        for ck in clear_keys:
+            rec[ck] = None
+        rec["updated_at"] = time.time()
+        data[thread_id] = rec
+        if len(data) > MAX_TRACKED_THREADS:
+            # Keep active threads + most recently updated threads
+            sorted_keys = sorted(
+                data.keys(),
+                key=lambda k: (
+                    1 if (data.get(k) or {}).get("active_job_id") else 0,
+                    float((data.get(k) or {}).get("updated_at") or 0.0),
+                ),
+                reverse=True,
+            )
+            trimmed = {k: data[k] for k in sorted_keys[:MAX_TRACKED_THREADS]}
+            data.clear()
+            data.update(trimmed)
+        return None, True
+
+    _with_registry("threads.json", _tx)
+
+
+def release_thread_claim_on_abort(thread_id: Optional[str], job_id: str, revert_turn_index: bool = False) -> None:
+    if not thread_id:
+        return
+
+    def _tx(data: Dict[str, Any]) -> Tuple[None, bool]:
+        rec = data.get(thread_id)
+        if not isinstance(rec, dict) or rec.get("active_job_id") != job_id:
+            return None, False
+        rec = dict(rec)
+        rec["active_job_id"] = None
+        if revert_turn_index and int(rec.get("turn_index") or 1) > 1:
+            rec["turn_index"] = int(rec["turn_index"]) - 1
+        rec["updated_at"] = time.time()
+        data[thread_id] = rec
+        return None, True
+
+    try:
+        _with_registry("threads.json", _tx)
+    except Exception:
+        pass
+
+
+def lookup_existing_request_job(request_id: Optional[str]) -> Optional[str]:
+    if not request_id:
+        return None
+
+    def _tx(data: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+        entry = data.get(request_id)
+        if isinstance(entry, dict) and entry.get("job_id"):
+            jid = str(entry["job_id"])
+            if (STATE_DIR / jid / "meta.json").exists():
+                return jid, False
+        return None, False
+
+    return _with_registry("requests.json", _tx)
+
+
+def bind_request_id_after_meta(request_id: Optional[str], job_id: str) -> Optional[str]:
+    """Bind `request_id -> job_id` ONLY AFTER `job_id/meta.json` exists on disk.
+    Prunes only entries whose referenced job directory has already been pruned."""
+    if not request_id:
+        return None
+
+    def _tx(data: Dict[str, Any]) -> Tuple[Optional[str], bool]:
+        existing = data.get(request_id)
+        if isinstance(existing, dict) and existing.get("job_id"):
+            jid = str(existing["job_id"])
+            if jid != job_id and (STATE_DIR / jid / "meta.json").exists():
+                return jid, False
+        # Evict only stale mappings whose job directory no longer exists
+        stale_keys = [
+            k
+            for k, v in data.items()
+            if not isinstance(v, dict)
+            or not v.get("job_id")
+            or not (STATE_DIR / str(v["job_id"]) / "meta.json").exists()
+        ]
+        for sk in stale_keys:
+            data.pop(sk, None)
+        data[request_id] = {"job_id": job_id, "updated_at": time.time()}
+        return None, True
+
+    return _with_registry("requests.json", _tx)
+
+
+# ---------------------------------------------------------------------------
+# Event Stream & Output Parsing (Bounded Memory + Verified Worktree Path)
+# ---------------------------------------------------------------------------
+
+def validate_candidate_worktree_path(raw_path: Optional[str]) -> Optional[str]:
+    if not raw_path:
+        return None
+    cleaned = raw_path.strip().rstrip(".,:;)]}")
+    if not cleaned or "/.git/" in cleaned or cleaned.endswith("/.git"):
+        return None
+    p = Path(cleaned)
+    try:
+        if p.is_dir() and (p / ".git").exists():
+            return str(p.resolve())
+    except OSError:
+        pass
+    return None
 
 
 def summarize_event(ev: Dict[str, Any]) -> Optional[str]:
@@ -210,9 +805,7 @@ def summarize_event(ev: Dict[str, Any]) -> Optional[str]:
         itype = item.get("type", "item")
         if itype == "reasoning":
             text = (item.get("text") or "").strip().replace("\n", " ")
-            if text:
-                return f"reasoning: {text[:220]}"
-            return None
+            return f"reasoning: {text[:220]}" if text else None
         if itype == "command_execution":
             cmd = (item.get("command") or "").strip().replace("\n", " ")
             status = item.get("status", "")
@@ -232,22 +825,27 @@ def summarize_event(ev: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def parse_events_file(events_path: Path, tail_lines: int = 25) -> Dict[str, Any]:
+def parse_events_file(events_path: Path, tail_lines: int = 25, allow_worktree_probe: bool = False) -> Dict[str, Any]:
     thread_id: Optional[str] = None
+    worktree_path: Optional[str] = None
     usage: Optional[Dict[str, Any]] = None
     last_agent_message: Optional[str] = None
     error_message: Optional[str] = None
     file_changes: List[Dict[str, Any]] = []
-    activities: List[str] = []
+    file_changes_total = 0
+    activities: Deque[str] = collections.deque(maxlen=max(1, tail_lines))
     event_count = 0
 
     if not events_path.exists():
         return {
             "thread_id": None,
+            "worktree_path": None,
             "usage": None,
             "last_agent_message": None,
             "error_message": None,
             "file_changes": [],
+            "file_changes_total": 0,
+            "file_changes_truncated": False,
             "recent_activity": [],
             "event_count": 0,
         }
@@ -274,6 +872,13 @@ def parse_events_file(events_path: Path, tail_lines: int = 25) -> Dict[str, Any]
                         thread_id = tid
 
                 etype = ev.get("type", "")
+                if allow_worktree_probe and not worktree_path and etype in ("thread.started", "turn.started"):
+                    wt_cand = ev.get("worktree_path") or ev.get("cwd")
+                    if not wt_cand and isinstance(ev.get("thread"), dict):
+                        wt_cand = ev["thread"].get("cwd") or ev["thread"].get("worktree_path")
+                    if isinstance(wt_cand, str):
+                        worktree_path = validate_candidate_worktree_path(wt_cand)
+
                 if etype == "turn.completed" and isinstance(ev.get("usage"), dict):
                     usage = ev["usage"]
                 elif etype in ("turn.failed", "error"):
@@ -292,7 +897,9 @@ def parse_events_file(events_path: Path, tail_lines: int = 25) -> Dict[str, Any]
                     elif itype == "file_change":
                         for c in item.get("changes") or []:
                             if isinstance(c, dict):
-                                file_changes.append(c)
+                                file_changes_total += 1
+                                if len(file_changes) < MAX_FILE_CHANGES:
+                                    file_changes.append(c)
 
                 summary = summarize_event(ev)
                 if summary:
@@ -302,25 +909,53 @@ def parse_events_file(events_path: Path, tail_lines: int = 25) -> Dict[str, Any]
 
     return {
         "thread_id": thread_id,
+        "worktree_path": worktree_path,
         "usage": usage,
         "last_agent_message": last_agent_message,
         "error_message": error_message,
         "file_changes": file_changes,
-        "recent_activity": activities[-max(1, tail_lines) :],
+        "file_changes_total": file_changes_total,
+        "file_changes_truncated": file_changes_total > len(file_changes),
+        "recent_activity": list(activities),
         "event_count": event_count,
     }
 
 
-def read_tail(path: Path, max_lines: int = 30, max_chars: int = 4000) -> str:
+def peek_thread_started_id(events_path: Path) -> Optional[str]:
+    """Read only the first few lines of `events.jsonl` to capture `thread.started` rapidly."""
+    if not events_path.exists():
+        return None
+    try:
+        with open(events_path, "r", encoding="utf-8", errors="replace") as f:
+            for _ in range(10):
+                line = f.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                ev = json.loads(line)
+                if isinstance(ev, dict):
+                    tid = ev.get("thread_id") or ev.get("session_id")
+                    if isinstance(tid, str) and tid:
+                        return tid
+    except Exception:
+        pass
+    return None
+
+
+def read_tail(path: Path, max_lines: int = 30, max_chars: int = 4000, max_bytes_seek: int = 32768) -> str:
     if not path.exists():
         return ""
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes_seek), os.SEEK_SET)
+            chunk = f.read().decode("utf-8", errors="replace")
+        lines = chunk.splitlines(keepends=True)
         text = "".join(lines[-max_lines:]).strip()
-        if len(text) > max_chars:
-            return text[-max_chars:]
-        return text
+        return text[-max_chars:] if len(text) > max_chars else text
     except Exception:
         return ""
 
@@ -346,39 +981,123 @@ def read_final_output(job_dir: Path, parsed_events: Dict[str, Any]) -> Tuple[str
     return content, truncated
 
 
+# ---------------------------------------------------------------------------
+# Orphan Reconciliation, Read-Only Snapshot & Retention
+# ---------------------------------------------------------------------------
+
+def is_bridge_owner_alive(meta: Dict[str, Any]) -> bool:
+    owner_pid = meta.get("bridge_pid")
+    owner_sig = meta.get("bridge_sig")
+    if not owner_pid:
+        return False
+    if int(owner_pid) == os.getpid():
+        return True
+    return check_recorded_process_state(int(owner_pid), owner_sig) in ("match", "unknown")
+
+
+def reconcile_orphaned_job_if_needed(job_dir: Path, meta: Dict[str, Any], live: Optional[LiveJob]) -> Dict[str, Any]:
+    """Transition a job to `exited_unknown` ONLY when BOTH its owning bridge process is dead
+    AND its child Codex process is confirmed dead (`check_recorded_process_state == 'dead'`)."""
+    status = meta.get("status", "unknown")
+    if status not in ("starting", "running") or live is not None:
+        return meta
+
+    # Never race against another live bridge process whose reaper owns this job!
+    if is_bridge_owner_alive(meta):
+        return meta
+
+    now = time.time()
+    pid = meta.get("pid")
+    proc_sig = meta.get("proc_sig")
+    created_at = float(meta.get("created_at") or now)
+
+    if status == "starting" and not pid:
+        if now - created_at < 30.0:
+            return meta
+        proc_state = "dead"
+    else:
+        proc_state = check_recorded_process_state(pid, proc_sig)
+
+    if proc_state != "dead":
+        return meta
+
+    def _reconcile(cur: Dict[str, Any]) -> None:
+        if cur.get("status") in TERMINAL_STATUSES:
+            return
+        cur["status"] = "exited_unknown"
+        if cur.get("finished_at") is None:
+            cur["finished_at"] = now
+
+    updated = update_job_meta(job_dir, _reconcile)
+    tid = updated.get("thread_id")
+    if tid:
+        upsert_thread_record(str(tid), {"active_job_id": None}, expected_owner_job_id=job_dir.name)
+    return updated
+
+
+def maybe_publish_live_thread_id(job_dir: Path, meta: Dict[str, Any], live: Optional[LiveJob], tid: Optional[str]) -> None:
+    if not tid or meta.get("ephemeral"):
+        return
+    if live is not None and live.published_thread_id == tid:
+        return
+    if live is not None:
+        live.published_thread_id = tid
+    if meta.get("thread_id") != tid:
+        def _set_tid(cur: Dict[str, Any]) -> None:
+            if not cur.get("thread_id"):
+                cur["thread_id"] = tid
+
+        update_job_meta(job_dir, _set_tid)
+    if meta.get("status") in ("starting", "running"):
+        upsert_thread_record(
+            tid,
+            {
+                "origin_cwd": meta.get("cwd"),
+                "worktree": bool(meta.get("worktree", False)),
+                "ephemeral": False,
+                "model": meta.get("model"),
+                "effort": meta.get("effort"),
+                "turn_index": int(meta.get("turn_index") or 1),
+                "active_job_id": job_dir.name,
+            },
+        )
+
+
 def build_job_snapshot(job_id: str, tail_lines: int = 25, include_output: bool = True) -> Dict[str, Any]:
-    job_dir = STATE_DIR / job_id
+    job_dir = resolve_job_dir(job_id)
     meta_path = job_dir / "meta.json"
-    meta = read_json(meta_path)
+    meta = read_json_optional(meta_path)
     if not meta:
-        raise ValueError(f"Unknown job_id: {job_id}")
+        raise ValueError(f"Missing metadata for job_id: {job_id}")
+
+    with JOBS_LOCK:
+        live = LIVE_JOBS.get(job_id)
+
+    meta = reconcile_orphaned_job_if_needed(job_dir, meta, live)
+    status = meta.get("status", "unknown")
 
     events_path = job_dir / "events.jsonl"
     stderr_path = job_dir / "stderr.log"
     out_path = job_dir / "last_message.md"
 
-    with JOBS_LOCK:
-        live = LIVE_JOBS.get(job_id)
-
-    # Reconcile persisted status if server restarted while job was running
-    status = meta.get("status", "unknown")
-    if status == "running" and live is None:
-        if not is_pid_alive(meta.get("pid")):
-            status = "completed" if out_path.exists() and out_path.stat().st_size > 0 else "exited_unknown"
-            meta["status"] = status
-            meta.setdefault("finished_at", time.time())
-            atomic_write_json(meta_path, meta)
-
-    parsed = parse_events_file(events_path, tail_lines=tail_lines)
+    is_wt = bool(meta.get("worktree", False))
+    parsed = parse_events_file(events_path, tail_lines=tail_lines, allow_worktree_probe=is_wt)
     thread_id = parsed.get("thread_id") or meta.get("thread_id")
-    if thread_id and thread_id != meta.get("thread_id"):
-        meta["thread_id"] = thread_id
-        atomic_write_json(meta_path, meta)
+    if status in ("starting", "running") and thread_id:
+        maybe_publish_live_thread_id(job_dir, meta, live, thread_id)
+
+    worktree_path = parsed.get("worktree_path") or (meta.get("worktree_path") if is_wt else None)
+    if is_wt and not worktree_path and stderr_path.exists():
+        stderr_preview = read_tail(stderr_path, max_lines=40)
+        m = WORKTREE_PATH_RE.search(stderr_preview)
+        if m:
+            worktree_path = validate_candidate_worktree_path(m.group(1))
 
     now = time.time()
-    started_at = meta.get("started_at") or meta.get("created_at") or now
+    started_at = float(meta.get("started_at") or meta.get("created_at") or now)
     finished_at = meta.get("finished_at")
-    elapsed = round((finished_at or now) - started_at, 2)
+    end_ts = float(finished_at) if finished_at is not None else now
+    elapsed = round(max(0.0, end_ts - started_at), 2)
 
     turn_index = int(meta.get("turn_index") or 1)
     ephemeral = bool(meta.get("ephemeral", False))
@@ -394,7 +1113,7 @@ def build_job_snapshot(job_id: str, tail_lines: int = 25, include_output: bool =
         "sandbox": meta.get("sandbox"),
         "effort": meta.get("effort"),
         "model": meta.get("model"),
-        "worktree": meta.get("worktree", False),
+        "worktree": is_wt,
         "elapsed_seconds": elapsed,
         "exit_code": meta.get("exit_code"),
         "event_count": parsed["event_count"],
@@ -406,6 +1125,13 @@ def build_job_snapshot(job_id: str, tail_lines: int = 25, include_output: bool =
             "stderr_log": str(stderr_path),
         },
     }
+
+    if worktree_path:
+        snap["worktree_path"] = worktree_path
+    if meta.get("git_context"):
+        snap["git_context"] = meta["git_context"]
+    if meta.get("request_id"):
+        snap["request_id"] = meta["request_id"]
 
     if ephemeral:
         snap["session_notice"] = "Ran with ephemeral=true (no session saved in ~/.codex; cannot resume via codex_reply)."
@@ -419,10 +1145,12 @@ def build_job_snapshot(job_id: str, tail_lines: int = 25, include_output: bool =
         snap["usage"] = parsed["usage"]
     if parsed.get("file_changes"):
         snap["file_changes"] = parsed["file_changes"]
+        snap["file_changes_total"] = parsed["file_changes_total"]
+        snap["file_changes_truncated"] = parsed["file_changes_truncated"]
     if parsed.get("error_message"):
         snap["error_message"] = parsed["error_message"]
 
-    if status in ("completed", "failed", "cancelled", "exited_unknown"):
+    if status in TERMINAL_STATUSES:
         if include_output:
             output, truncated = read_final_output(job_dir, parsed)
             snap["output"] = output
@@ -444,35 +1172,108 @@ def prune_old_jobs(max_jobs: int) -> None:
     if max_jobs <= 0 or not STATE_DIR.exists():
         return
     try:
-        entries: List[Tuple[float, Path, Dict[str, Any]]] = []
+        now = time.time()
+        with JOBS_LOCK:
+            live_map = dict(LIVE_JOBS)
+            protected_ids = {jid for jid, lj in live_map.items() if lj.waiters > 0 or lj.proc.poll() is None}
+
+        terminal_entries: List[Tuple[float, Path]] = []
         for p in STATE_DIR.iterdir():
-            if not p.is_dir():
+            if not p.is_dir() or p.is_symlink() or not JOB_ID_RE.match(p.name):
                 continue
-            meta = read_json(p / "meta.json")
+            if p.name in protected_ids:
+                continue
+            meta = read_json_optional(p / "meta.json")
             if not meta:
                 continue
-            ts = float(meta.get("created_at") or p.stat().st_mtime)
-            entries.append((ts, p, meta))
-        entries.sort(key=lambda item: item[0], reverse=True)
-        if len(entries) <= max_jobs:
-            return
-        with JOBS_LOCK:
-            live_ids = set(LIVE_JOBS.keys())
-        for _, job_dir, meta in entries[max_jobs:]:
-            if job_dir.name in live_ids:
+            if meta.get("status") in ("starting", "running"):
+                meta = reconcile_orphaned_job_if_needed(p, meta, live_map.get(p.name))
+            if meta.get("status") not in TERMINAL_STATUSES:
                 continue
-            if meta.get("status") == "running" and is_pid_alive(meta.get("pid")):
+            fin = float(meta.get("finished_at") or meta.get("created_at") or p.stat().st_mtime)
+            terminal_entries.append((fin, p))
+
+        terminal_entries.sort(key=lambda item: item[0], reverse=True)
+        for fin, job_dir in terminal_entries[max_jobs:]:
+            if now - fin < 30.0:
                 continue
             shutil.rmtree(job_dir, ignore_errors=True)
     except Exception as exc:
         log_err(f"Error pruning old jobs: {exc}")
 
 
+# ---------------------------------------------------------------------------
+# Subprocess Spawning & Monotonic Wait Budgeting
+# ---------------------------------------------------------------------------
+
+def compute_wait_budget(requested_seconds: int, wait_ctx: Optional[RequestWaitContext]) -> float:
+    clamped = float(max(0, min(int(requested_seconds), MAX_WAIT_SECONDS)))
+    if clamped <= 0.0:
+        return 0.0
+    if wait_ctx is None:
+        return clamped
+    elapsed = time.monotonic() - wait_ctx.started_mono
+    remaining_before_deadline = CLIENT_DEADLINE_SECONDS - elapsed - DELIVERY_RESERVE_SECONDS
+    return max(0.0, min(clamped, remaining_before_deadline))
+
+
+def wait_on_event_or_cancel(done_event: threading.Event, budget: float, wait_ctx: Optional[RequestWaitContext]) -> None:
+    if budget <= 0.0:
+        return
+    if wait_ctx is None:
+        done_event.wait(timeout=budget)
+        return
+    deadline = time.monotonic() + budget
+    while not done_event.is_set() and not wait_ctx.cancel_event.is_set():
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            break
+        done_event.wait(timeout=min(0.25, rem))
+
+
+def make_job_dir(prefix: str) -> Path:
+    ensure_private_dir(STATE_DIR, verify_state_root=True)
+    for _ in range(10):
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        job_id = f"{prefix}-{ts}-{uuid.uuid4().hex[:12]}"
+        job_dir = STATE_DIR / job_id
+        try:
+            job_dir.mkdir(mode=0o700, parents=False, exist_ok=False)
+            os.chmod(job_dir, 0o700)
+            return job_dir
+        except FileExistsError:
+            continue
+    raise RuntimeError("Failed to allocate unique job directory")
+
+
+def reserve_launch_slot() -> None:
+    global RESERVED_LAUNCH_SLOTS
+    with JOBS_LOCK:
+        active = sum(1 for lj in LIVE_JOBS.values() if lj.proc.poll() is None)
+        if active + RESERVED_LAUNCH_SLOTS >= MAX_CONCURRENT_RUNNING:
+            raise RuntimeError(
+                f"Too many concurrent Codex jobs running ({MAX_CONCURRENT_RUNNING}). "
+                "Wait for an active job via codex_wait or cancel one via codex_cancel."
+            )
+        RESERVED_LAUNCH_SLOTS += 1
+
+
+def release_launch_slot() -> None:
+    global RESERVED_LAUNCH_SLOTS
+    with JOBS_LOCK:
+        RESERVED_LAUNCH_SLOTS = max(0, RESERVED_LAUNCH_SLOTS - 1)
+
+
+BRIDGE_SELF_SIG = get_process_identity(os.getpid())[1]
+
+
 def spawn_codex_job(
     *,
     mode: str,
     cmd: List[str],
-    cwd: Path,
+    exec_cwd: Path,
+    recorded_cwd: Path,
+    clear_worktree_in_registry: bool,
     prompt_stdin: Optional[str],
     sandbox: str,
     effort: Optional[str],
@@ -481,134 +1282,279 @@ def spawn_codex_job(
     ephemeral: bool,
     turn_index: int,
     max_jobs: int,
+    secret_env: Dict[str, str],
+    git_context: Optional[Dict[str, Any]],
+    request_id: Optional[str],
     initial_thread_id: Optional[str],
     job_dir: Path,
     wait_seconds: int,
+    wait_ctx: Optional[RequestWaitContext],
 ) -> Dict[str, Any]:
+    reserve_launch_slot()
+    slot_held = True
     job_id = job_dir.name
-    job_dir.mkdir(parents=True, exist_ok=True)
+
     events_path = job_dir / "events.jsonl"
     stderr_path = job_dir / "stderr.log"
     meta_path = job_dir / "meta.json"
+    prompt_path = job_dir / "prompt.txt"
+    out_path = job_dir / "last_message.md"
 
-    if prompt_stdin is not None:
-        (job_dir / "prompt.txt").write_text(prompt_stdin, encoding="utf-8")
-
-    now = time.time()
-    meta: Dict[str, Any] = {
-        "job_id": job_id,
-        "mode": mode,
-        "status": "running",
-        "pid": None,
-        "cwd": str(cwd),
-        "sandbox": sandbox,
-        "effort": effort,
-        "model": model,
-        "worktree": worktree,
-        "ephemeral": ephemeral,
-        "turn_index": turn_index,
-        "thread_id": initial_thread_id,
-        "cmd": cmd,
-        "created_at": now,
-        "started_at": now,
-        "finished_at": None,
-        "exit_code": None,
-    }
-    atomic_write_json(meta_path, meta)
-    prune_old_jobs(max_jobs)
-
-    stdout_f = open(events_path, "wb")
-    stderr_f = open(stderr_path, "wb")
     try:
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd),
-            stdin=subprocess.PIPE if prompt_stdin is not None else subprocess.DEVNULL,
-            stdout=stdout_f,
-            stderr=stderr_f,
-            env=build_child_env(),
-            start_new_session=True,
-        )
+        # Pre-create private output and prompt files (`0600`) BEFORE publishing meta or spawning Codex
+        write_private_text(out_path, "")
+        if prompt_stdin is not None:
+            write_private_text(prompt_path, prompt_stdin)
+
+        now = time.time()
+        initial_meta: Dict[str, Any] = {
+            "job_id": job_id,
+            "mode": mode,
+            "status": "starting",
+            "pid": None,
+            "proc_sig": None,
+            "bridge_pid": os.getpid(),
+            "bridge_sig": BRIDGE_SELF_SIG,
+            "cancel_requested": False,
+            "cwd": str(recorded_cwd),
+            "exec_cwd": str(exec_cwd),
+            "sandbox": sandbox,
+            "effort": effort,
+            "model": model,
+            "worktree": worktree,
+            "ephemeral": ephemeral,
+            "turn_index": turn_index,
+            "thread_id": initial_thread_id,
+            "request_id": request_id,
+            "git_context": git_context,
+            "cmd": cmd,
+            "created_at": now,
+            "started_at": now,
+            "finished_at": None,
+            "exit_code": None,
+        }
+        atomic_write_json(meta_path, initial_meta)
+
+        # Bind request_id AFTER meta.json is published so concurrent retries immediately find valid metadata
+        if request_id:
+            raced_existing = bind_request_id_after_meta(request_id, job_id)
+            if raced_existing and raced_existing != job_id:
+                release_launch_slot()
+                slot_held = False
+                release_thread_claim_on_abort(initial_thread_id, job_id, revert_turn_index=(mode == "reply"))
+                shutil.rmtree(job_dir, ignore_errors=True)
+                if wait_seconds > 0:
+                    return handle_codex_wait(
+                        {"job_id": raced_existing, "timeout_seconds": max(1, wait_seconds)},
+                        wait_ctx=wait_ctx,
+                    )
+                return build_job_snapshot(raced_existing)
     except Exception:
-        stdout_f.close()
-        stderr_f.close()
-        meta["status"] = "failed"
-        meta["finished_at"] = time.time()
-        atomic_write_json(meta_path, meta)
+        if slot_held:
+            release_launch_slot()
+        release_thread_claim_on_abort(initial_thread_id, job_id, revert_turn_index=(mode == "reply"))
+        shutil.rmtree(job_dir, ignore_errors=True)
         raise
 
-    if prompt_stdin is not None and proc.stdin is not None:
+    stdin_fd: Optional[int] = None
+    stdout_fd: Optional[int] = None
+    stderr_fd: Optional[int] = None
+    proc: Optional[subprocess.Popen[bytes]] = None
+    done_event = threading.Event()
+
+    try:
+        if prompt_stdin is not None:
+            stdin_fd = os.open(str(prompt_path), os.O_RDONLY)
+        stdout_fd = os.open(str(events_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        stderr_fd = os.open(str(stderr_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            proc.stdin.write(prompt_stdin.encode("utf-8"))
-            proc.stdin.close()
-        except BrokenPipeError:
+            os.fchmod(stdout_fd, 0o600)
+            os.fchmod(stderr_fd, 0o600)
+        except OSError:
             pass
 
-    meta["pid"] = proc.pid
-    atomic_write_json(meta_path, meta)
+        with JOBS_LOCK:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(exec_cwd),
+                stdin=stdin_fd if stdin_fd is not None else subprocess.DEVNULL,
+                stdout=stdout_fd,
+                stderr=stderr_fd,
+                env=build_child_env(cmd[0], secret_env),
+                close_fds=True,
+                start_new_session=True,
+            )
+            live = LiveJob(job_id=job_id, proc=proc, done_event=done_event)
+            live.waiters = 1 if wait_seconds > 0 else 0
+            LIVE_JOBS[job_id] = live
+            RESERVED_LAUNCH_SLOTS_DEC = True
+        release_launch_slot()
+        slot_held = False
 
-    done_event = threading.Event()
-    live = LiveJob(job_id=job_id, proc=proc, done_event=done_event)
-    with JOBS_LOCK:
-        LIVE_JOBS[job_id] = live
+        _, proc_sig = get_process_identity(proc.pid)
 
-    def _reaper() -> None:
-        try:
-            rc = proc.wait()
-        finally:
-            stdout_f.close()
-            stderr_f.close()
-            parsed = parse_events_file(events_path, tail_lines=5)
-            cur_meta = read_json(meta_path) or meta
-            if cur_meta.get("status") != "cancelled":
-                cur_meta["status"] = "completed" if rc == 0 else "failed"
-            cur_meta["exit_code"] = rc
-            cur_meta["finished_at"] = time.time()
-            if parsed.get("thread_id"):
-                cur_meta["thread_id"] = parsed["thread_id"]
-            atomic_write_json(meta_path, cur_meta)
-            done_event.set()
+        def _mark_running(cur: Dict[str, Any]) -> None:
+            cur["pid"] = proc.pid  # type: ignore[union-attr]
+            cur["proc_sig"] = proc_sig
+            if cur.get("status") == "starting":
+                cur["status"] = "running"
+            cur["started_at"] = time.time()
+
+        update_job_meta(job_dir, _mark_running)
+    except Exception:
+        if slot_held:
+            release_launch_slot()
+            slot_held = False
+        if proc is not None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
             with JOBS_LOCK:
                 LIVE_JOBS.pop(job_id, None)
-            prune_old_jobs(max_jobs)
+        release_thread_claim_on_abort(initial_thread_id, job_id, revert_turn_index=(mode == "reply"))
+
+        def _mark_spawn_failed(cur: Dict[str, Any]) -> None:
+            cur["status"] = "failed"
+            cur["finished_at"] = time.time()
+
+        update_job_meta(job_dir, _mark_spawn_failed)
+        raise
+    finally:
+        for fd in (stdin_fd, stdout_fd, stderr_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    def _watch_early_thread_id() -> None:
+        """Publish `thread.started` into `meta.json` and `threads.json` within ~100ms of launch
+        so cross-process callers cannot start a competing reply before this run finishes."""
+        for _ in range(40):
+            if done_event.is_set():
+                return
+            tid = peek_thread_started_id(events_path)
+            if tid:
+                cur_meta = read_json_optional(meta_path) or initial_meta
+                try:
+                    maybe_publish_live_thread_id(job_dir, cur_meta, live, tid)
+                except Exception:
+                    pass
+                return
+            time.sleep(0.1)
+
+    if not initial_thread_id and not ephemeral:
+        threading.Thread(target=_watch_early_thread_id, name=f"tid-{job_id}", daemon=True).start()
+
+    def _reaper() -> None:
+        rc: Optional[int] = None
+        try:
+            rc = proc.wait()
+        except Exception as exc:
+            log_err(f"Error waiting on child {job_id}: {exc}")
+        finally:
+            try:
+                try:
+                    os.chmod(out_path, 0o600)
+                except OSError:
+                    pass
+                parsed = parse_events_file(events_path, tail_lines=25, allow_worktree_probe=worktree)
+                tid = parsed.get("thread_id") or initial_thread_id
+                wt_path = parsed.get("worktree_path") if worktree else None
+                fin_now = time.time()
+
+                def _finalize(cur: Dict[str, Any]) -> None:
+                    was_cancelled = bool(cur.get("cancel_requested") or live.cancel_requested or cur.get("status") == "cancelled")
+                    # Owning reaper's observed exit overrides provisional `exited_unknown` as well as `starting`/`running`
+                    if was_cancelled and rc != 0:
+                        cur["status"] = "cancelled"
+                    elif cur.get("status") not in DEFINITIVE_TERMINAL_STATUSES:
+                        cur["status"] = "completed" if rc == 0 else "failed"
+                    cur["exit_code"] = rc
+                    cur["finished_at"] = fin_now
+                    if tid:
+                        cur["thread_id"] = tid
+                    if wt_path:
+                        cur["worktree_path"] = wt_path
+
+                update_job_meta(job_dir, _finalize)
+
+                if tid and not ephemeral:
+                    clear_wt = ("worktree_path",) if clear_worktree_in_registry else ()
+                    try:
+                        upsert_thread_record(
+                            tid,
+                            {
+                                "origin_cwd": str(recorded_cwd),
+                                "worktree": worktree,
+                                "worktree_path": wt_path,
+                                "ephemeral": False,
+                                "model": model,
+                                "effort": effort,
+                                "turn_index": turn_index,
+                                "active_job_id": None,
+                            },
+                            expected_owner_job_id=job_id,
+                            clear_keys=clear_wt,
+                        )
+                    except Exception as reg_exc:
+                        log_err(f"Registry update warning on {job_id}: {reg_exc}")
+                elif tid and ephemeral:
+                    try:
+                        upsert_thread_record(
+                            tid,
+                            {"ephemeral": True, "active_job_id": None},
+                            expected_owner_job_id=job_id,
+                        )
+                    except Exception:
+                        pass
+
+                try:
+                    live.final_snapshot = build_job_snapshot(job_id)
+                except Exception:
+                    live.final_snapshot = None
+            finally:
+                done_event.set()
+                with JOBS_LOCK:
+                    LIVE_JOBS.pop(job_id, None)
+                prune_old_jobs(max_jobs)
 
     threading.Thread(target=_reaper, name=f"reaper-{job_id}", daemon=True).start()
+    prune_old_jobs(max_jobs)
 
-    wait_sec = max(0, min(int(wait_seconds), MAX_WAIT_SECONDS))
-    if wait_sec > 0:
-        done_event.wait(timeout=wait_sec)
+    if wait_seconds > 0:
+        try:
+            budget = compute_wait_budget(wait_seconds, wait_ctx)
+            wait_on_event_or_cancel(done_event, budget, wait_ctx)
+            if done_event.is_set() and live.final_snapshot is not None:
+                return live.final_snapshot
+        finally:
+            with JOBS_LOCK:
+                live.waiters = max(0, live.waiters - 1)
 
     return build_job_snapshot(job_id)
 
 
-def get_live_defaults() -> Tuple[str, Optional[str], str, int]:
-    """Read CODEX_BIN, CODEX_DEFAULT_MODEL, CODEX_DEFAULT_EFFORT, and CODEX_MAX_JOBS dynamically
-    from mcp_config.json so future config edits take effect immediately without restarting MCP."""
-    cfg_override = os.environ.get("CODEX_MCP_CONFIG_PATH", "").strip()
-    cfg_path = Path(cfg_override) if cfg_override else (Path(__file__).resolve().parent.parent / "mcp_config.json")
-    cfg = read_json(cfg_path) or {}
-    srv_env = (((cfg.get("mcpServers") or {}).get("codex_collab") or {}).get("env")) or {}
-    cfg_bin = str(srv_env.get("CODEX_BIN") or "").strip()
-    codex_bin = os.path.expanduser(cfg_bin) if cfg_bin else resolve_codex_bin()
-    model = (str(srv_env.get("CODEX_DEFAULT_MODEL") or "").strip()) or DEFAULT_MODEL
-    eff = (str(srv_env.get("CODEX_DEFAULT_EFFORT") or "").strip().lower()) or DEFAULT_EFFORT
-    if eff not in VALID_EFFORTS:
-        eff = DEFAULT_EFFORT
-    try:
-        max_jobs = max(1, int(srv_env.get("CODEX_MAX_JOBS") or DEFAULT_MAX_JOBS))
-    except (TypeError, ValueError):
-        max_jobs = DEFAULT_MAX_JOBS
-    return codex_bin, model, eff, max_jobs
+# ---------------------------------------------------------------------------
+# Tool Handlers
+# ---------------------------------------------------------------------------
 
-
-def validate_common_args(args: Dict[str, Any], default_effort: Optional[str] = None) -> Dict[str, Any]:
-    codex_bin, live_default_model, live_default_effort, live_max_jobs = get_live_defaults()
+def validate_common_args(
+    args: Dict[str, Any],
+    *,
+    default_effort: Optional[str] = None,
+    allow_worktree: bool = True,
+) -> Dict[str, Any]:
+    codex_bin, live_default_model, live_default_effort, live_max_jobs, secret_env = get_live_defaults()
     effective_default_effort = default_effort if default_effort is not None else live_default_effort
-    if not os.path.isfile(codex_bin) or not os.access(codex_bin, os.X_OK):
-        raise ValueError(
-            f"Codex executable not found or not executable: {codex_bin}. "
-            "Install @openai/codex or set CODEX_BIN in mcp_config.json."
-        )
 
     cwd_raw = args.get("cwd") or os.path.expanduser("~")
     cwd = Path(os.path.expanduser(str(cwd_raw))).resolve()
@@ -636,6 +1582,8 @@ def validate_common_args(args: Dict[str, Any], default_effort: Optional[str] = N
         model = live_default_model
 
     worktree = bool(args.get("worktree", False))
+    if worktree and not allow_worktree:
+        raise ValueError("worktree=true is only supported on codex_run (Codex CLI rejects --worktree on resume/review)")
     if worktree and not is_git_repo(cwd):
         raise ValueError(f"worktree=true requires cwd to be inside a Git repository: {cwd}")
 
@@ -669,11 +1617,16 @@ def validate_common_args(args: Dict[str, Any], default_effort: Optional[str] = N
         wait_seconds = int(wait_seconds)
     except (TypeError, ValueError):
         raise ValueError("wait_seconds must be an integer")
+    wait_seconds = max(0, min(wait_seconds, MAX_WAIT_SECONDS))
 
     web_search = bool(args.get("web_search", False))
     output_schema = args.get("output_schema")
     if output_schema is not None and not isinstance(output_schema, dict):
         raise ValueError("output_schema must be a JSON object (dict)")
+
+    request_id = str(args.get("request_id") or "").strip() or None
+    if request_id and len(request_id) > 128:
+        raise ValueError("request_id must be <= 128 characters")
 
     return {
         "codex_bin": codex_bin,
@@ -688,27 +1641,42 @@ def validate_common_args(args: Dict[str, Any], default_effort: Optional[str] = N
         "wait_seconds": wait_seconds,
         "web_search": web_search,
         "output_schema": output_schema,
+        "request_id": request_id,
         "max_jobs": live_max_jobs,
+        "secret_env": secret_env,
     }
 
 
-def make_job_dir(prefix: str) -> Path:
-    ts = time.strftime("%Y%m%d-%H%M%S")
-    job_id = f"{prefix}-{ts}-{uuid.uuid4().hex[:6]}"
-    job_dir = STATE_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-    return job_dir
+def _attach_existing_request_if_present(
+    request_id: Optional[str],
+    wait_seconds: int,
+    wait_ctx: Optional[RequestWaitContext],
+) -> Optional[Dict[str, Any]]:
+    existing_jid = lookup_existing_request_job(request_id)
+    if not existing_jid:
+        return None
+    if wait_seconds > 0:
+        return handle_codex_wait({"job_id": existing_jid, "timeout_seconds": wait_seconds}, wait_ctx=wait_ctx)
+    return build_job_snapshot(existing_jid)
 
 
-def handle_codex_run(args: Dict[str, Any]) -> Dict[str, Any]:
+def handle_codex_run(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
     prompt = str(args.get("prompt") or "").strip()
     if not prompt:
         raise ValueError("prompt is required and cannot be empty")
 
-    cfg = validate_common_args(args, default_effort=None)
+    cfg = validate_common_args(args, default_effort=None, allow_worktree=True)
     ephemeral = bool(args.get("ephemeral", False))
+    if cfg["worktree"] and ephemeral:
+        raise ValueError("Codex CLI does not support combining worktree=true with ephemeral=true")
+
+    existing = _attach_existing_request_if_present(cfg["request_id"], cfg["wait_seconds"], wait_ctx)
+    if existing is not None:
+        return existing
+
     job_dir = make_job_dir("run")
     out_path = job_dir / "last_message.md"
+    git_ctx = capture_git_context(cfg["cwd"])
 
     cmd: List[str] = [cfg["codex_bin"], "-a", "never"]
     if cfg["web_search"]:
@@ -740,7 +1708,9 @@ def handle_codex_run(args: Dict[str, Any]) -> Dict[str, Any]:
     return spawn_codex_job(
         mode="run",
         cmd=cmd,
-        cwd=cfg["cwd"],
+        exec_cwd=cfg["cwd"],
+        recorded_cwd=cfg["cwd"],
+        clear_worktree_in_registry=False,
         prompt_stdin=prompt,
         sandbox=cfg["sandbox"],
         effort=cfg["effort"],
@@ -749,28 +1719,17 @@ def handle_codex_run(args: Dict[str, Any]) -> Dict[str, Any]:
         ephemeral=ephemeral,
         turn_index=1,
         max_jobs=cfg["max_jobs"],
+        secret_env=cfg["secret_env"],
+        git_context=git_ctx,
+        request_id=cfg["request_id"],
         initial_thread_id=None,
         job_dir=job_dir,
         wait_seconds=cfg["wait_seconds"],
+        wait_ctx=wait_ctx,
     )
 
 
-def find_meta_for_thread(thread_id: str) -> Optional[Dict[str, Any]]:
-    if not STATE_DIR.exists():
-        return None
-    dirs = sorted(
-        (p for p in STATE_DIR.iterdir() if p.is_dir() and (p / "meta.json").exists()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    for d in dirs[:100]:
-        meta = read_json(d / "meta.json")
-        if meta and meta.get("thread_id") == thread_id:
-            return meta
-    return None
-
-
-def handle_codex_reply(args: Dict[str, Any]) -> Dict[str, Any]:
+def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
     thread_id = str(args.get("thread_id") or "").strip()
     if not thread_id:
         raise ValueError("thread_id is required to resume a Codex session")
@@ -778,38 +1737,67 @@ def handle_codex_reply(args: Dict[str, Any]) -> Dict[str, Any]:
     if not prompt:
         raise ValueError("prompt is required and cannot be empty")
 
-    reply_args = dict(args)
-    prior_meta = find_meta_for_thread(thread_id)
-    turn_index = 2
-    if prior_meta:
-        if prior_meta.get("ephemeral"):
-            raise ValueError(
-                f"Thread {thread_id} was started with ephemeral=true and was not persisted to ~/.codex; "
-                "start a fresh codex_run call with distilled context instead."
-            )
-        turn_index = int(prior_meta.get("turn_index") or 1) + 1
-        if not reply_args.get("cwd") and prior_meta.get("cwd") and Path(str(prior_meta["cwd"])).is_dir():
-            reply_args["cwd"] = str(prior_meta["cwd"])
-        if not reply_args.get("model") and prior_meta.get("model"):
-            reply_args["model"] = str(prior_meta["model"])
-        if not reply_args.get("effort") and prior_meta.get("effort"):
-            reply_args["effort"] = str(prior_meta["effort"])
+    # Resolve retried request_id FIRST before checking competing active turns on thread_id!
+    req_id_early = str(args.get("request_id") or "").strip() or None
+    wait_early = int(args.get("wait_seconds", DEFAULT_WAIT_SECONDS))
+    existing = _attach_existing_request_if_present(req_id_early, max(0, min(wait_early, MAX_WAIT_SECONDS)), wait_ctx)
+    if existing is not None:
+        return existing
 
-    cfg = validate_common_args(reply_args, default_effort=None)
+    # Also check in-memory live jobs whose early `thread.started` matches `thread_id`
+    with JOBS_LOCK:
+        active_live_ids = [jid for jid, lj in LIVE_JOBS.items() if lj.proc.poll() is None]
+    for live_jid in active_live_ids:
+        ev_tid = peek_thread_started_id(STATE_DIR / live_jid / "events.jsonl")
+        if ev_tid == thread_id:
+            raise ValueError(
+                f"Thread {thread_id} already has an active turn running (job_id={live_jid}). "
+                f"Call codex_wait(job_id='{live_jid}') before sending another reply."
+            )
+
+    caller_supplied_cwd = bool(args.get("cwd") and str(args.get("cwd")).strip())
     job_dir = make_job_dir("reply")
+
+    try:
+        claimed = claim_or_prepare_reply_turn(thread_id, job_dir.name, caller_supplied_cwd)
+        reply_args = dict(args)
+        inherited_worktree = bool(claimed.get("worktree", False)) and not caller_supplied_cwd
+
+        if not caller_supplied_cwd:
+            candidates = (
+                [claimed.get("worktree_path"), claimed.get("origin_cwd")]
+                if inherited_worktree
+                else [claimed.get("origin_cwd")]
+            )
+            for cand in candidates:
+                if cand and Path(str(cand)).is_dir():
+                    reply_args["cwd"] = str(cand)
+                    break
+        if not reply_args.get("model") and claimed.get("model"):
+            reply_args["model"] = str(claimed["model"])
+        if not reply_args.get("effort") and claimed.get("effort"):
+            reply_args["effort"] = str(claimed["effort"])
+
+        cfg = validate_common_args(reply_args, default_effort=None, allow_worktree=False)
+    except Exception:
+        release_thread_claim_on_abort(thread_id, job_dir.name, revert_turn_index=True)
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
     out_path = job_dir / "last_message.md"
+    git_ctx = capture_git_context(cfg["cwd"])
 
     cmd: List[str] = [cfg["codex_bin"], "-a", "never"]
     if cfg["web_search"]:
         cmd.append("--search")
-    cmd.extend(["exec", "-s", cfg["sandbox"], "-C", str(cfg["cwd"])])
+    cmd.extend(["exec", "-s", cfg["sandbox"]])
+    if caller_supplied_cwd:
+        cmd.extend(["-C", str(cfg["cwd"])])
     for d in cfg["add_dirs"]:
         cmd.extend(["--add-dir", d])
     cmd.append("resume")
 
-    if cfg["worktree"]:
-        cmd.append("--worktree")
-    elif not is_git_repo(cfg["cwd"]):
+    if not is_git_repo(cfg["cwd"]) and not inherited_worktree:
         cmd.append("--skip-git-repo-check")
     if cfg["model"]:
         cmd.extend(["-m", cfg["model"]])
@@ -829,26 +1817,38 @@ def handle_codex_reply(args: Dict[str, Any]) -> Dict[str, Any]:
     return spawn_codex_job(
         mode="reply",
         cmd=cmd,
-        cwd=cfg["cwd"],
+        exec_cwd=cfg["cwd"],
+        recorded_cwd=cfg["cwd"],
+        clear_worktree_in_registry=caller_supplied_cwd,
         prompt_stdin=prompt,
         sandbox=cfg["sandbox"],
         effort=cfg["effort"],
         model=cfg["model"],
-        worktree=cfg["worktree"],
+        worktree=inherited_worktree,
         ephemeral=False,
-        turn_index=turn_index,
+        turn_index=int(claimed.get("turn_index") or 2),
         max_jobs=cfg["max_jobs"],
+        secret_env=cfg["secret_env"],
+        git_context=git_ctx,
+        request_id=cfg["request_id"],
         initial_thread_id=thread_id,
         job_dir=job_dir,
         wait_seconds=cfg["wait_seconds"],
+        wait_ctx=wait_ctx,
     )
 
 
-def handle_codex_review(args: Dict[str, Any]) -> Dict[str, Any]:
-    # Enforce read-only for reviews
+def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    unknown_keys = sorted(set(args.keys()) - ALLOWED_REVIEW_KEYS)
+    if unknown_keys:
+        raise ValueError(
+            f"codex_review rejected unsupported argument(s): {', '.join(unknown_keys)}. "
+            "Reviews run strictly read-only without custom config/provider overrides."
+        )
+
     review_args = dict(args)
     review_args["sandbox"] = "read-only"
-    cfg = validate_common_args(review_args, default_effort=None)
+    cfg = validate_common_args(review_args, default_effort=None, allow_worktree=False)
 
     if not is_git_repo(cfg["cwd"]):
         raise ValueError(f"codex_review requires cwd to be inside a Git repository: {cfg['cwd']}")
@@ -868,18 +1868,35 @@ def handle_codex_review(args: Dict[str, Any]) -> Dict[str, Any]:
     if scope == "custom" and not custom_prompt:
         raise ValueError("prompt is required when scope='custom'")
 
+    existing = _attach_existing_request_if_present(cfg["request_id"], cfg["wait_seconds"], wait_ctx)
+    if existing is not None:
+        return existing
+
+    # Fail fast if scope='base' references a non-existent ref or unrelated history
+    git_ctx = capture_git_context(
+        cfg["cwd"],
+        base_branch=base_branch if scope == "base" else None,
+        require_merge_base=(scope == "base"),
+    )
+
     job_dir = make_job_dir("review")
     out_path = job_dir / "last_message.md"
     ephemeral = bool(args.get("ephemeral", True))
 
-    # Codex CLI 0.173 forbids combining --uncommitted/--base/--commit with [PROMPT].
-    # When both a git scope AND custom review prompt are supplied, route through
-    # `codex exec -s read-only` with an explicit git-diff review directive.
     if custom_prompt and scope in ("uncommitted", "base", "commit"):
         if scope == "uncommitted":
-            target_desc = "all uncommitted changes (`git status` and `git diff`, including staged `git diff --cached` and untracked files)"
+            target_desc = (
+                "all uncommitted changes in the working tree (`git status --short`, "
+                "unstaged `git diff`, staged `git diff --cached`, and untracked files)"
+            )
         elif scope == "base":
-            target_desc = f"all changes compared against base branch `{base_branch}` (`git diff {base_branch}...HEAD`)"
+            mb = (git_ctx or {}).get("merge_base")
+            assert mb, "merge_base must be resolved when scope='base'"
+            target_desc = (
+                f"all changes relative to merge-base `{mb}` (branch `{base_branch}`) "
+                f"using `git diff {mb}` (includes committed, staged, and unstaged tracked changes) "
+                f"plus `git ls-files --others --exclude-standard`"
+            )
         else:
             target_desc = f"commit `{commit_sha}` (`git show {commit_sha}`)"
 
@@ -907,13 +1924,13 @@ def handle_codex_review(args: Dict[str, Any]) -> Dict[str, Any]:
             cmd.extend(["-m", cfg["model"]])
         if cfg["effort"]:
             cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
-        for kv in cfg["extra_config"]:
-            cmd.extend(["-c", kv])
         cmd.extend(["--json", "--color", "never", "-o", str(out_path), "-"])
         return spawn_codex_job(
             mode="review",
             cmd=cmd,
-            cwd=cfg["cwd"],
+            exec_cwd=cfg["cwd"],
+            recorded_cwd=cfg["cwd"],
+            clear_worktree_in_registry=False,
             prompt_stdin=full_prompt,
             sandbox="read-only",
             effort=cfg["effort"],
@@ -922,12 +1939,15 @@ def handle_codex_review(args: Dict[str, Any]) -> Dict[str, Any]:
             ephemeral=ephemeral,
             turn_index=1,
             max_jobs=cfg["max_jobs"],
+            secret_env=cfg["secret_env"],
+            git_context=git_ctx,
+            request_id=cfg["request_id"],
             initial_thread_id=None,
             job_dir=job_dir,
             wait_seconds=cfg["wait_seconds"],
+            wait_ctx=wait_ctx,
         )
 
-    # Native `codex exec review` path
     cmd = [
         cfg["codex_bin"],
         "-a",
@@ -953,8 +1973,6 @@ def handle_codex_review(args: Dict[str, Any]) -> Dict[str, Any]:
         cmd.extend(["-m", cfg["model"]])
     if cfg["effort"]:
         cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
-    for kv in cfg["extra_config"]:
-        cmd.extend(["-c", kv])
     cmd.extend(["--json", "-o", str(out_path)])
 
     prompt_stdin: Optional[str] = None
@@ -965,7 +1983,9 @@ def handle_codex_review(args: Dict[str, Any]) -> Dict[str, Any]:
     return spawn_codex_job(
         mode="review",
         cmd=cmd,
-        cwd=cfg["cwd"],
+        exec_cwd=cfg["cwd"],
+        recorded_cwd=cfg["cwd"],
+        clear_worktree_in_registry=False,
         prompt_stdin=prompt_stdin,
         sandbox="read-only",
         effort=cfg["effort"],
@@ -974,130 +1994,226 @@ def handle_codex_review(args: Dict[str, Any]) -> Dict[str, Any]:
         ephemeral=ephemeral,
         turn_index=1,
         max_jobs=cfg["max_jobs"],
+        secret_env=cfg["secret_env"],
+        git_context=git_ctx,
+        request_id=cfg["request_id"],
         initial_thread_id=None,
         job_dir=job_dir,
         wait_seconds=cfg["wait_seconds"],
+        wait_ctx=wait_ctx,
     )
 
 
-def handle_codex_wait(args: Dict[str, Any]) -> Dict[str, Any]:
+def handle_codex_wait(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
     job_id = str(args.get("job_id") or "").strip()
-    if not job_id:
-        raise ValueError("job_id is required")
+    job_dir = resolve_job_dir(job_id)
 
-    timeout = max(1, min(int(args.get("timeout_seconds", 60)), MAX_WAIT_SECONDS))
-    tail_lines = int(args.get("tail_lines", 25))
+    requested_timeout = max(1, min(int(args.get("timeout_seconds", 90)), MAX_WAIT_SECONDS))
+    tail_lines = max(1, min(int(args.get("tail_lines", 25)), 200))
+    budget = compute_wait_budget(requested_timeout, wait_ctx)
 
     with JOBS_LOCK:
         live = LIVE_JOBS.get(job_id)
+        if live is not None:
+            live.waiters += 1
 
     if live is not None:
-        live.done_event.wait(timeout=timeout)
+        try:
+            wait_on_event_or_cancel(live.done_event, budget, wait_ctx)
+            if live.done_event.is_set() and live.final_snapshot is not None and tail_lines == 25:
+                return live.final_snapshot
+        finally:
+            with JOBS_LOCK:
+                live.waiters = max(0, live.waiters - 1)
     else:
-        # Fallback polling if server restarted after spawning job
-        meta = read_json(STATE_DIR / job_id / "meta.json")
+        meta = read_json_optional(job_dir / "meta.json")
         if not meta:
             raise ValueError(f"Unknown job_id: {job_id}")
-        deadline = time.time() + timeout
-        while meta.get("status") == "running" and is_pid_alive(meta.get("pid")) and time.time() < deadline:
-            time.sleep(1.0)
-            meta = read_json(STATE_DIR / job_id / "meta.json") or meta
+        deadline = time.monotonic() + budget
+        while time.monotonic() < deadline and not (wait_ctx and wait_ctx.cancel_event.is_set()):
+            st = meta.get("status")
+            if st in TERMINAL_STATUSES:
+                break
+            if st == "starting" and not meta.get("pid"):
+                if not is_bridge_owner_alive(meta) and (time.time() - float(meta.get("created_at") or 0.0)) >= 30.0:
+                    break
+            elif check_recorded_process_state(meta.get("pid"), meta.get("proc_sig")) == "dead" and not is_bridge_owner_alive(meta):
+                break
+            time.sleep(0.35)
+            meta = read_json_optional(job_dir / "meta.json") or meta
 
     return build_job_snapshot(job_id, tail_lines=tail_lines)
 
 
-def handle_codex_status(args: Dict[str, Any]) -> Dict[str, Any]:
+def handle_codex_status(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    del wait_ctx
     job_id = str(args.get("job_id") or "").strip()
     if not job_id:
         limit = max(1, min(int(args.get("limit", 10)), 50))
         jobs: List[Dict[str, Any]] = []
         if STATE_DIR.exists():
             dirs = sorted(
-                (p for p in STATE_DIR.iterdir() if p.is_dir() and (p / "meta.json").exists()),
+                (
+                    p
+                    for p in STATE_DIR.iterdir()
+                    if p.is_dir() and not p.is_symlink() and JOB_ID_RE.match(p.name) and (p / "meta.json").exists()
+                ),
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )
+            now = time.time()
+            with JOBS_LOCK:
+                live_map = dict(LIVE_JOBS)
             for d in dirs[:limit]:
-                try:
-                    snap = build_job_snapshot(d.name, tail_lines=3, include_output=False)
-                    jobs.append(
-                        {
-                            "job_id": snap["job_id"],
-                            "mode": snap["mode"],
-                            "status": snap["status"],
-                            "thread_id": snap["thread_id"],
-                            "effort": snap["effort"],
-                            "sandbox": snap["sandbox"],
-                            "elapsed_seconds": snap["elapsed_seconds"],
-                            "cwd": snap["cwd"],
-                        }
-                    )
-                except Exception:
+                meta = read_json_optional(d / "meta.json")
+                if not meta:
                     continue
+                meta = reconcile_orphaned_job_if_needed(d, meta, live_map.get(d.name))
+                started = float(meta.get("started_at") or meta.get("created_at") or now)
+                fin = meta.get("finished_at")
+                elapsed = round(max(0.0, (float(fin) if fin is not None else now) - started), 2)
+                ephemeral = bool(meta.get("ephemeral", False))
+                jobs.append(
+                    {
+                        "job_id": d.name,
+                        "mode": meta.get("mode"),
+                        "status": meta.get("status"),
+                        "thread_id": None if ephemeral else meta.get("thread_id"),
+                        "turn_index": int(meta.get("turn_index") or 1),
+                        "ephemeral": ephemeral,
+                        "effort": meta.get("effort"),
+                        "model": meta.get("model"),
+                        "sandbox": meta.get("sandbox"),
+                        "elapsed_seconds": elapsed,
+                        "cwd": meta.get("cwd"),
+                    }
+                )
         return {"jobs": jobs, "state_dir": str(STATE_DIR)}
 
-    tail_lines = int(args.get("tail_lines", 25))
+    tail_lines = max(1, min(int(args.get("tail_lines", 25)), 200))
     return build_job_snapshot(job_id, tail_lines=tail_lines)
 
 
-def handle_codex_cancel(args: Dict[str, Any]) -> Dict[str, Any]:
+def handle_codex_cancel(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    del wait_ctx
     job_id = str(args.get("job_id") or "").strip()
-    if not job_id:
-        raise ValueError("job_id is required")
-
-    job_dir = STATE_DIR / job_id
-    meta_path = job_dir / "meta.json"
-    meta = read_json(meta_path)
+    job_dir = resolve_job_dir(job_id)
+    meta = read_json_optional(job_dir / "meta.json")
     if not meta:
         raise ValueError(f"Unknown job_id: {job_id}")
 
-    pid = meta.get("pid")
-    terminated = False
-    if pid and is_pid_alive(pid):
-        try:
-            os.killpg(pid, signal.SIGTERM)
-            terminated = True
-        except ProcessLookupError:
-            pass
-        except Exception:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                terminated = True
-            except Exception:
-                pass
+    if meta.get("status") in TERMINAL_STATUSES:
+        snap = build_job_snapshot(job_id, tail_lines=10)
+        snap["already_terminal"] = True
+        snap["terminated_process"] = False
+        return snap
 
-        # Brief grace period then SIGKILL
-        deadline = time.time() + 3.0
-        while time.time() < deadline and is_pid_alive(pid):
-            time.sleep(0.2)
-        if is_pid_alive(pid):
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except Exception:
+    with JOBS_LOCK:
+        live = LIVE_JOBS.get(job_id)
+
+    terminated = False
+    confirmed_dead = False
+
+    if live is not None:
+        with live.signal_lock:
+            if live.proc.poll() is None:
+                # Record cancel_requested BEFORE signalling so the reaper publishes `cancelled` consistently
+                live.cancel_requested = True
+                update_job_meta(job_dir, lambda cur: cur.__setitem__("cancel_requested", True))
                 try:
-                    os.kill(pid, signal.SIGKILL)
-                except Exception:
+                    os.killpg(live.proc.pid, signal.SIGTERM)
+                    terminated = True
+                except ProcessLookupError:
+                    confirmed_dead = True
+                except OSError:
+                    try:
+                        live.proc.terminate()
+                        terminated = True
+                    except OSError:
+                        pass
+
+                live.done_event.wait(timeout=3.0)
+                if live.proc.poll() is None:
+                    try:
+                        os.killpg(live.proc.pid, signal.SIGKILL)
+                        terminated = True
+                    except ProcessLookupError:
+                        confirmed_dead = True
+                    except OSError:
+                        try:
+                            live.proc.kill()
+                            terminated = True
+                        except OSError:
+                            pass
+                    live.done_event.wait(timeout=2.0)
+
+            confirmed_dead = live.proc.poll() is not None
+        if confirmed_dead:
+            live.done_event.wait(timeout=1.0)
+    else:
+        pid = meta.get("pid")
+        proc_sig = meta.get("proc_sig")
+        if check_recorded_process_state(pid, proc_sig) == "match":
+            update_job_meta(job_dir, lambda cur: cur.__setitem__("cancel_requested", True))
+            try:
+                os.killpg(int(pid), signal.SIGTERM)  # type: ignore[arg-type]
+                terminated = True
+            except ProcessLookupError:
+                confirmed_dead = True
+            except OSError:
+                try:
+                    os.kill(int(pid), signal.SIGTERM)  # type: ignore[arg-type]
+                    terminated = True
+                except OSError:
                     pass
 
-    meta["status"] = "cancelled"
-    meta["finished_at"] = time.time()
-    atomic_write_json(meta_path, meta)
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and check_recorded_process_state(pid, proc_sig) == "match":
+                time.sleep(0.2)
+            if check_recorded_process_state(pid, proc_sig) == "match":
+                try:
+                    os.killpg(int(pid), signal.SIGKILL)  # type: ignore[arg-type]
+                    terminated = True
+                except OSError:
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)  # type: ignore[arg-type]
+                        terminated = True
+                    except OSError:
+                        pass
+                time.sleep(0.2)
+            confirmed_dead = check_recorded_process_state(pid, proc_sig) == "dead"
+
+            if confirmed_dead and terminated:
+                def _mark_orphan_cancelled(cur: Dict[str, Any]) -> None:
+                    if cur.get("status") not in DEFINITIVE_TERMINAL_STATUSES:
+                        cur["status"] = "cancelled"
+                    if cur.get("finished_at") is None:
+                        cur["finished_at"] = time.time()
+
+                meta = update_job_meta(job_dir, _mark_orphan_cancelled)
+                tid = meta.get("thread_id")
+                if tid:
+                    upsert_thread_record(str(tid), {"active_job_id": None}, expected_owner_job_id=job_id)
 
     snap = build_job_snapshot(job_id, tail_lines=10)
     snap["terminated_process"] = terminated
     return snap
 
 
+# ---------------------------------------------------------------------------
+# MCP Tool Definitions & JSON-RPC 2.0 Dispatcher
+# ---------------------------------------------------------------------------
+
 TOOLS: List[Dict[str, Any]] = [
     {
         "name": "codex_run",
         "description": (
             "Invoke OpenAI Codex CLI (GPT) on a distilled research, derivation, debugging, "
-            "or engineering task. Hybrid sync/async: waits up to wait_seconds (default 90s) "
-            "and returns the full answer + thread_id if finished; if Codex is still thinking, "
-            "returns status='running' with a job_id and live activity so you can continue via "
-            "codex_wait or codex_status without timeout loss. Set wait_seconds=0 to launch "
-            "parallel background jobs immediately. Defaults to sandbox='read-only'."
+            f"or engineering task. Hybrid sync/async: waits up to wait_seconds (default {DEFAULT_WAIT_SECONDS}s, "
+            f"max {MAX_WAIT_SECONDS}s) and returns the full answer + thread_id if finished; if Codex is still "
+            "thinking, returns status='running' with a job_id and live activity so you can continue via "
+            "codex_wait or codex_status without timeout loss. Set wait_seconds=0 to launch background jobs "
+            "immediately. Defaults to sandbox='read-only' and hot-reads model/effort from mcp_config.json."
         ),
         "inputSchema": {
             "type": "object",
@@ -1120,21 +2236,21 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "enum": list(VALID_EFFORTS),
                     "default": DEFAULT_EFFORT,
-                    "description": "Reasoning depth. Defaults to CODEX_DEFAULT_EFFORT (currently 'max'). Use 'max' for maximum single-thread reasoning depth (proofs, tough bugs, reviews) and 'ultra' for maximum reasoning with Codex internal multi-task delegation.",
+                    "description": "Reasoning depth. Defaults to CODEX_DEFAULT_EFFORT ('max'). Use 'max' for maximum single-thread reasoning depth and 'ultra' for maximum reasoning with Codex internal task delegation.",
                 },
                 "model": {
                     "type": "string",
-                    "description": f"Optional Codex model slug override. Defaults to CODEX_DEFAULT_MODEL ({DEFAULT_MODEL or 'Codex CLI default'}).",
+                    "description": "Optional Codex model slug override. Omit by default to use CODEX_DEFAULT_MODEL from mcp_config.json.",
                 },
                 "worktree": {
                     "type": "boolean",
                     "default": False,
-                    "description": "If true, runs Codex in an isolated managed Git worktree (requires cwd inside a Git repo).",
+                    "description": "If true, runs Codex in an isolated managed Git worktree (requires cwd inside a Git repo; incompatible with ephemeral=true).",
                 },
                 "ephemeral": {
                     "type": "boolean",
                     "default": False,
-                    "description": "If true, runs Codex with --ephemeral (no session saved in ~/.codex; cannot be resumed via codex_reply). Keep false when multi-turn follow-up may be needed.",
+                    "description": "If true, runs Codex with --ephemeral (no session saved in ~/.codex; cannot be resumed via codex_reply; incompatible with worktree=true).",
                 },
                 "images": {
                     "type": "array",
@@ -1160,12 +2276,16 @@ TOOLS: List[Dict[str, Any]] = [
                     "items": {"type": "string"},
                     "description": "Optional raw Codex `-c key=value` overrides.",
                 },
+                "request_id": {
+                    "type": "string",
+                    "description": "Optional caller-generated idempotency key; retrying the same request_id attaches to the existing job instead of launching a duplicate.",
+                },
                 "wait_seconds": {
                     "type": "integer",
                     "default": DEFAULT_WAIT_SECONDS,
                     "minimum": 0,
                     "maximum": MAX_WAIT_SECONDS,
-                    "description": "Max seconds to wait synchronously before returning a running job_id (0 = immediate async).",
+                    "description": f"Max seconds to wait synchronously before returning a running job_id (0 = immediate async, max {MAX_WAIT_SECONDS}).",
                 },
             },
             "required": ["prompt"],
@@ -1175,15 +2295,15 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "codex_reply",
         "description": (
             "Continue an existing Codex conversation using its thread_id (`codex exec resume`), "
-            "preserving full prior reasoning context across turns. Uses the same hybrid wait_seconds "
-            "auto-handoff behavior as codex_run."
+            "preserving full prior reasoning context and managed worktree across turns. Uses the same "
+            "hybrid wait_seconds auto-handoff behavior as codex_run."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "thread_id": {
                     "type": "string",
-                    "description": "The thread_id returned by a previous codex_run or codex_reply call.",
+                    "description": "The thread_id returned by a previous non-ephemeral codex_run or codex_reply call.",
                 },
                 "prompt": {
                     "type": "string",
@@ -1191,7 +2311,7 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "cwd": {
                     "type": "string",
-                    "description": "Absolute working directory (match the original session's cwd).",
+                    "description": "Optional explicit directory override. Omit by default so Codex preserves the thread's original cwd / managed worktree.",
                 },
                 "sandbox": {
                     "type": "string",
@@ -1201,13 +2321,17 @@ TOOLS: List[Dict[str, Any]] = [
                 "effort": {
                     "type": "string",
                     "enum": list(VALID_EFFORTS),
-                    "description": "Optional reasoning effort override for this follow-up turn.",
+                    "description": "Optional reasoning effort override (inherits prior turn's effort when omitted).",
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional model override.",
+                    "description": "Optional model override (inherits prior turn's model when omitted).",
                 },
                 "images": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "add_dirs": {
                     "type": "array",
                     "items": {"type": "string"},
                 },
@@ -1217,6 +2341,14 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "output_schema": {
                     "type": "object",
+                },
+                "extra_config": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "request_id": {
+                    "type": "string",
+                    "description": "Optional caller-generated idempotency key.",
                 },
                 "wait_seconds": {
                     "type": "integer",
@@ -1231,9 +2363,9 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "codex_review",
         "description": (
-            "Run an independent, read-only adversarial code review via Codex on a Git repository "
-            "(uncommitted changes, diff against a base branch, a specific commit, or custom review prompt). "
-            "Supports hybrid wait_seconds auto-handoff."
+            "Run an independent, strictly read-only adversarial code review via Codex on a Git repository "
+            "(uncommitted changes, merge-base diff against base_branch, a specific commit, or custom review prompt). "
+            "Defaults to ephemeral=true and supports hybrid wait_seconds auto-handoff."
         ),
         "inputSchema": {
             "type": "object",
@@ -1246,7 +2378,7 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "enum": ["uncommitted", "base", "commit", "custom"],
                     "default": "uncommitted",
-                    "description": "Which diff to review: uncommitted, base (vs base_branch), commit (commit_sha), or custom (prompt-defined).",
+                    "description": "Which diff to review: uncommitted, base (merge-base vs base_branch), commit (commit_sha), or custom (prompt-defined).",
                 },
                 "base_branch": {
                     "type": "string",
@@ -1275,7 +2407,11 @@ TOOLS: List[Dict[str, Any]] = [
                 "ephemeral": {
                     "type": "boolean",
                     "default": True,
-                    "description": "Defaults to true (--ephemeral) so one-off reviews do not clutter the Codex Desktop sidebar. Set false only if you need the review thread saved in ~/.codex.",
+                    "description": "Defaults to true (--ephemeral) so one-off reviews do not clutter the Codex Desktop sidebar.",
+                },
+                "request_id": {
+                    "type": "string",
+                    "description": "Optional caller-generated idempotency key.",
                 },
                 "wait_seconds": {
                     "type": "integer",
@@ -1290,8 +2426,8 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "codex_wait",
         "description": (
-            "Wait up to timeout_seconds for a running background Codex job to complete, returning "
-            "either the full final output or an updated progress snapshot."
+            f"Wait up to timeout_seconds (max {MAX_WAIT_SECONDS}s) for a running background Codex job to complete, "
+            "returning either the full final output or an updated progress snapshot."
         ),
         "inputSchema": {
             "type": "object",
@@ -1302,7 +2438,7 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "default": 60,
+                    "default": 90,
                     "minimum": 1,
                     "maximum": MAX_WAIT_SECONDS,
                 },
@@ -1347,7 +2483,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "codex_cancel",
-        "description": "Terminate a running background Codex job and its child process group cleanly.",
+        "description": "Terminate a running background Codex job cleanly (no-op if already completed/failed).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1371,36 +2507,81 @@ TOOL_HANDLERS = {
 }
 
 
-def dispatch_tool_call(req_id: Any, params: Dict[str, Any]) -> None:
+def send_jsonrpc(payload: Any) -> None:
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with STDOUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
+
+def make_result(req_id: Any, result: Dict[str, Any]) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def make_error(req_id: Any, code: int, message: str, data: Any = None) -> Dict[str, Any]:
+    err: Dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        err["data"] = data
+    return {"jsonrpc": "2.0", "id": req_id, "error": err}
+
+
+def register_wait_context(req_id: Any, started_mono: float) -> Tuple[str, RequestWaitContext]:
+    req_key = json.dumps(req_id, sort_keys=True)
+    ctx = RequestWaitContext(req_id=req_id, started_mono=started_mono)
+    with CANCELLED_REQ_LOCK:
+        IN_FLIGHT_REQUESTS[req_key] = ctx
+    return req_key, ctx
+
+
+def unregister_wait_context(req_key: str) -> None:
+    with CANCELLED_REQ_LOCK:
+        IN_FLIGHT_REQUESTS.pop(req_key, None)
+
+
+def execute_tool_payload(params: Dict[str, Any], wait_ctx: Optional[RequestWaitContext]) -> Dict[str, Any]:
     name = params.get("name")
-    arguments = params.get("arguments") or {}
-    handler = TOOL_HANDLERS.get(name)
+    raw_args = params.get("arguments")
+    if raw_args is None:
+        arguments: Dict[str, Any] = {}
+    elif isinstance(raw_args, dict):
+        arguments = raw_args
+    else:
+        raise TypeError("Tool 'arguments' must be a JSON object")
+
+    handler = TOOL_HANDLERS.get(str(name or ""))
     if handler is None:
-        send_error(req_id, -32602, f"Unknown tool: {name}")
-        return
-    try:
-        data = handler(arguments)
-        send_result(
-            req_id,
+        raise KeyError(f"Unknown tool: {name}")
+
+    data = handler(arguments, wait_ctx=wait_ctx)
+    is_err = bool(
+        name in ("codex_run", "codex_reply", "codex_review", "codex_wait")
+        and data.get("status") in ("failed", "exited_unknown")
+    )
+    return {
+        "content": [
             {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps(data, ensure_ascii=False, indent=2),
-                    }
-                ],
-                "isError": False,
-            },
-        )
+                "type": "text",
+                "text": json.dumps(data, ensure_ascii=False, indent=2),
+            }
+        ],
+        "isError": is_err,
+    }
+
+
+def run_tool_with_registered_ctx(req_id: Any, params: Dict[str, Any], req_key: str, wait_ctx: RequestWaitContext) -> Dict[str, Any]:
+    try:
+        return make_result(req_id, execute_tool_payload(params, wait_ctx))
+    except (KeyError, TypeError) as exc:
+        return make_error(req_id, -32602, str(exc))
     except Exception as exc:
-        send_result(
+        return make_result(
             req_id,
             {
                 "content": [
                     {
                         "type": "text",
                         "text": json.dumps(
-                            {"error": str(exc), "tool": name},
+                            {"error": str(exc), "tool": params.get("name")},
                             ensure_ascii=False,
                             indent=2,
                         ),
@@ -1409,64 +2590,139 @@ def dispatch_tool_call(req_id: Any, params: Dict[str, Any]) -> None:
                 "isError": True,
             },
         )
+    finally:
+        unregister_wait_context(req_key)
 
 
-def handle_message(msg: Dict[str, Any]) -> None:
+def dispatch_async_tool_call(req_id: Any, params: Dict[str, Any], req_key: str, wait_ctx: RequestWaitContext) -> None:
+    resp = run_tool_with_registered_ctx(req_id, params, req_key, wait_ctx)
+    send_jsonrpc(resp)
+
+
+def dispatch_async_batch(items: List[Any], started_mono: float) -> None:
+    """Process a JSON-RPC batch off the stdin reader thread so cancellations/pings stay responsive."""
+    pre_registered: Dict[int, Tuple[str, RequestWaitContext]] = {}
+    for idx, item in enumerate(items):
+        if isinstance(item, dict) and item.get("method") == "tools/call" and item.get("id") is not None:
+            pre_registered[idx] = register_wait_context(item["id"], started_mono)
+
+    responses: List[Dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        if idx in pre_registered:
+            req_key, wait_ctx = pre_registered[idx]
+            raw_params = item.get("params")
+            if raw_params is not None and not isinstance(raw_params, dict):
+                unregister_wait_context(req_key)
+                responses.append(make_error(item["id"], -32602, "Invalid params: expected JSON object"))
+            else:
+                responses.append(run_tool_with_registered_ctx(item["id"], raw_params or {}, req_key, wait_ctx))
+        else:
+            resp = process_single_message(item, started_mono, allow_async_spawn=False)
+            if resp is not None:
+                responses.append(resp)
+
+    if responses:
+        send_jsonrpc(responses)
+
+
+def process_single_message(msg: Any, started_mono: float, allow_async_spawn: bool = True) -> Optional[Dict[str, Any]]:
+    if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+        req_id = msg.get("id") if isinstance(msg, dict) and "id" in msg else None
+        return make_error(req_id, -32600, "Invalid Request")
+
     method = msg.get("method")
+    has_id = "id" in msg and msg.get("id") is not None
     req_id = msg.get("id")
-    params = msg.get("params") or {}
+    raw_params = msg.get("params")
 
-    # Notifications have no id and expect no response
-    if req_id is None:
-        return
+    if not isinstance(method, str) or not method:
+        return make_error(req_id if has_id else None, -32600, "Invalid Request: missing method")
+
+    if raw_params is not None and not isinstance(raw_params, dict):
+        if not has_id:
+            return None
+        return make_error(req_id, -32602, "Invalid params: expected JSON object")
+
+    params: Dict[str, Any] = raw_params or {}
+
+    if not has_id:
+        if method == "notifications/cancelled":
+            cancelled_id = params.get("requestId")
+            if cancelled_id is not None:
+                key = json.dumps(cancelled_id, sort_keys=True)
+                with CANCELLED_REQ_LOCK:
+                    ctx = IN_FLIGHT_REQUESTS.get(key)
+                    if ctx is not None:
+                        ctx.cancel_event.set()
+        return None
 
     if method == "initialize":
-        client_ver = params.get("protocolVersion") or "2025-03-26"
-        send_result(
+        requested_ver = str(params.get("protocolVersion") or "").strip()
+        negotiated = requested_ver if requested_ver in SUPPORTED_PROTOCOL_VERSIONS else FALLBACK_PROTOCOL_VERSION
+        return make_result(
             req_id,
             {
-                "protocolVersion": client_ver,
+                "protocolVersion": negotiated,
                 "capabilities": {"tools": {"listChanged": False}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             },
         )
-        return
 
     if method == "ping":
-        send_result(req_id, {})
-        return
+        return make_result(req_id, {})
 
     if method == "tools/list":
-        send_result(req_id, {"tools": TOOLS})
-        return
+        return make_result(req_id, {"tools": TOOLS})
 
     if method == "tools/call":
-        threading.Thread(
-            target=dispatch_tool_call,
-            args=(req_id, params),
-            name=f"tool-{params.get('name', 'unknown')}",
-            daemon=True,
-        ).start()
-        return
+        # Register cancellation context BEFORE spawning the worker thread to prevent early-cancel race
+        req_key, wait_ctx = register_wait_context(req_id, started_mono)
+        if not allow_async_spawn:
+            return run_tool_with_registered_ctx(req_id, params, req_key, wait_ctx)
+        try:
+            threading.Thread(
+                target=dispatch_async_tool_call,
+                args=(req_id, params, req_key, wait_ctx),
+                name=f"tool-{params.get('name', 'unknown')}",
+                daemon=True,
+            ).start()
+        except Exception:
+            unregister_wait_context(req_key)
+            raise
+        return None
 
-    send_error(req_id, -32601, f"Method not found: {method}")
+    return make_error(req_id, -32601, f"Method not found: {method}")
 
 
 def main() -> int:
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    tighten_existing_state_permissions()
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
             continue
+        started_mono = time.monotonic()
         try:
-            msg = json.loads(line)
+            parsed = json.loads(line)
         except json.JSONDecodeError as exc:
-            send_error(None, -32700, f"Parse error: {exc}")
+            send_jsonrpc(make_error(None, -32700, f"Parse error: {exc}"))
             continue
-        if not isinstance(msg, dict):
-            send_error(None, -32600, "Invalid Request: expected JSON object")
+
+        if isinstance(parsed, list):
+            if not parsed:
+                send_jsonrpc(make_error(None, -32600, "Invalid Request: empty batch"))
+                continue
+            threading.Thread(
+                target=dispatch_async_batch,
+                args=(parsed, started_mono),
+                name="jsonrpc-batch",
+                daemon=True,
+            ).start()
             continue
-        handle_message(msg)
+
+        resp = process_single_message(parsed, started_mono, allow_async_spawn=True)
+        if resp is not None:
+            send_jsonrpc(resp)
+
     return 0
 
 
