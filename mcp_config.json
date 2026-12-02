@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "codex_collab": {
+      "command": "python3",
+      "type": "stdio",
+      "args": [
+        "scripts/codex_mcp_bridge.py"
+      ],
+      "env": {
+        "CODEX_DEFAULT_MODEL": "gpt-6.2-astra",
+        "CODEX_DEFAULT_EFFORT": "max",
+        "CODEX_MAX_JOBS": "100",
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+      }
+    }
+  }
+}
