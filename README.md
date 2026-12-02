@@ -175,6 +175,14 @@ codex-collab/
 └── README.md
 ```
 
+## Related Ecosystem ([AI Research Agent Kit](https://github.com/Zer0Echo/ai-research-agent-kit))
+
+Part of the modular [**AI Research Agent Kit**](https://github.com/Zer0Echo/ai-research-agent-kit) collection:
+
+- [**`ai-research-agent-kit`**](https://github.com/Zer0Echo/ai-research-agent-kit) — Collection hub & one-command installer across Antigravity, Claude Code, Codex CLI, and Cursor.
+- [**`academic-research-skill`**](https://github.com/Zer0Echo/academic-research-skill) — End-to-end falsification stage-gates (`Gates 0-5`), steelmanned official baselines, 10k paired bootstrap CIs, plain deductive prose, and `#1F4E78` print-ink scientific figures.
+- [**`google-colab-cli-skill`**](https://github.com/Zer0Echo/google-colab-cli-skill) — Headless `--auth=adc` authentication, `BUSY`-kernel GPU liveness, and compute-unit safety guardrails for remote Google Colab runtimes.
+
 ## License
 
 [MIT](./LICENSE)
