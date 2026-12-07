@@ -26,6 +26,7 @@ Handle directly without delegating: routine codebase exploration, file reading, 
 
 ## Session Management Policy
 
+- **Native Project / Conversation Binding (`conversation_id`)**: Whenever `<user_information>` provides `Conversation ID`, pass `conversation_id="<uuid>"` on `codex_run`, `codex_reply`, and `codex_review` so every session binds deterministically to its owning Antigravity **Project** or standalone **Conversation** in the **Co** console.
 - **Task-Scoped Threads (`<= 4` turns)**: Use `codex_reply` only to drill deeper into the *same* sub-problem (target `<= 4` turns total to avoid prompt-size snowballing). Start a **fresh `codex_run`** with newly distilled context whenever switching sub-problems, after substantial local code edits, or when starting a new conversation window.
 - **Reviews Always Isolated & Ephemeral**: Never ask an implementation/derivation thread to review its own work. Always run `codex_review` (which defaults to `ephemeral=true` so one-off reviews do not clutter the user's Codex Desktop sidebar). Keep `codex_run` persistent by default (`ephemeral=false`), setting `ephemeral=true` only for disposable one-shot checks.
 - **Audit Retention**: Local job artifacts in `~/.gemini/codex-collab-jobs/` automatically retain the latest 100 completed runs (`CODEX_MAX_JOBS=100`).

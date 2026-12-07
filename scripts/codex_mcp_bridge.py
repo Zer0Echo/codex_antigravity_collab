@@ -16,17 +16,19 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 SERVER_NAME = "codex-collab-bridge"
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.8.0"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 UI_RESOURCE_URI = "ui://codex-collab/co-console.html"
 UI_RESOURCE_MIME = "text/html;profile=mcp-app"
@@ -61,6 +63,8 @@ KNOWN_STATE_FILES: Set[str] = {
     ".requests.json.lock",
     "ui_prefs.json",
     ".ui_prefs.json.lock",
+    "attribution.json",
+    ".attribution.json.lock",
 }
 ALLOWED_REVIEW_KEYS: Set[str] = {
     "cwd",
@@ -74,6 +78,7 @@ ALLOWED_REVIEW_KEYS: Set[str] = {
     "ephemeral",
     "wait_seconds",
     "request_id",
+    "conversation_id",
 }
 
 DEFAULT_WAIT_SECONDS = 110
@@ -88,12 +93,14 @@ MAX_FILE_CHANGES = 200
 JOB_ID_RE = re.compile(r"^[a-z]+-\d{8}-\d{6}-[0-9a-f]{6,32}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
+CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 WORKTREE_PATH_RE = re.compile(r"(/[^\s\"'`]+/worktrees/[^\s\"'`]+)")
 
+DEFAULT_STATE_DIR = Path(os.path.expanduser("~/.gemini/codex-collab-jobs")).resolve()
 STATE_DIR = Path(
     os.environ.get(
         "CODEX_BRIDGE_STATE_DIR",
-        os.path.expanduser("~/.gemini/codex-collab-jobs"),
+        str(DEFAULT_STATE_DIR),
     )
 ).resolve()
 
@@ -652,6 +659,7 @@ def claim_or_prepare_reply_turn(
                             "ephemeral": bool(meta.get("ephemeral", False)),
                             "model": meta.get("model"),
                             "effort": meta.get("effort"),
+                            "conversation_id": meta.get("conversation_id"),
                             "turn_index": int(meta.get("turn_index") or 1),
                             "active_job_id": d.name if meta.get("status") in ("starting", "running") else None,
                             "updated_at": time.time(),
@@ -1117,18 +1125,18 @@ def maybe_publish_live_thread_id(job_dir: Path, meta: Dict[str, Any], live: Opti
 
         update_job_meta(job_dir, _set_tid)
     if meta.get("status") in ("starting", "running"):
-        upsert_thread_record(
-            tid,
-            {
-                "origin_cwd": meta.get("cwd"),
-                "worktree": bool(meta.get("worktree", False)),
-                "ephemeral": False,
-                "model": meta.get("model"),
-                "effort": meta.get("effort"),
-                "turn_index": int(meta.get("turn_index") or 1),
-                "active_job_id": job_dir.name,
-            },
-        )
+        rec_patch: Dict[str, Any] = {
+            "origin_cwd": meta.get("cwd"),
+            "worktree": bool(meta.get("worktree", False)),
+            "ephemeral": False,
+            "model": meta.get("model"),
+            "effort": meta.get("effort"),
+            "turn_index": int(meta.get("turn_index") or 1),
+            "active_job_id": job_dir.name,
+        }
+        if meta.get("conversation_id"):
+            rec_patch["conversation_id"] = str(meta["conversation_id"])
+        upsert_thread_record(tid, rec_patch)
 
 
 def build_job_snapshot(job_id: str, tail_lines: int = 25, include_output: bool = True) -> Dict[str, Any]:
@@ -1262,10 +1270,25 @@ def prune_old_jobs(max_jobs: int) -> None:
             terminal_entries.append((fin, p))
 
         terminal_entries.sort(key=lambda item: item[0], reverse=True)
+        pruned_ids: Set[str] = set()
         for fin, job_dir in terminal_entries[max_jobs:]:
             if now - fin < 30.0:
                 continue
+            pruned_ids.add(job_dir.name)
             shutil.rmtree(job_dir, ignore_errors=True)
+        if pruned_ids and (STATE_DIR / "attribution.json").exists():
+            def _prune_attr(cur: Dict[str, Any]) -> Tuple[None, bool]:
+                dirty = False
+                for jid in pruned_ids:
+                    if jid in cur:
+                        cur.pop(jid, None)
+                        dirty = True
+                return None, dirty
+
+            try:
+                _with_registry("attribution.json", _prune_attr)
+            except Exception:
+                pass
     except Exception as exc:
         log_err(f"Error pruning old jobs: {exc}")
 
@@ -1353,6 +1376,7 @@ def spawn_codex_job(
     secret_env: Dict[str, str],
     git_context: Optional[Dict[str, Any]],
     request_id: Optional[str],
+    conversation_id: Optional[str],
     initial_thread_id: Optional[str],
     job_dir: Path,
     wait_seconds: int,
@@ -1394,6 +1418,7 @@ def spawn_codex_job(
             "turn_index": turn_index,
             "thread_id": initial_thread_id,
             "request_id": request_id,
+            "conversation_id": conversation_id,
             "git_context": git_context,
             "cmd": cmd,
             "created_at": now,
@@ -1558,18 +1583,21 @@ def spawn_codex_job(
                 if tid and not ephemeral:
                     clear_wt = ("worktree_path",) if clear_worktree_in_registry else ()
                     try:
+                        rec_done: Dict[str, Any] = {
+                            "origin_cwd": str(recorded_cwd),
+                            "worktree": worktree,
+                            "worktree_path": wt_path,
+                            "ephemeral": False,
+                            "model": model,
+                            "effort": effort,
+                            "turn_index": turn_index,
+                            "active_job_id": None,
+                        }
+                        if conversation_id:
+                            rec_done["conversation_id"] = conversation_id
                         upsert_thread_record(
                             tid,
-                            {
-                                "origin_cwd": str(recorded_cwd),
-                                "worktree": worktree,
-                                "worktree_path": wt_path,
-                                "ephemeral": False,
-                                "model": model,
-                                "effort": effort,
-                                "turn_index": turn_index,
-                                "active_job_id": None,
-                            },
+                            rec_done,
                             expected_owner_job_id=job_id,
                             clear_keys=clear_wt,
                         )
@@ -1696,6 +1724,17 @@ def validate_common_args(
     if request_id and len(request_id) > 128:
         raise ValueError("request_id must be <= 128 characters")
 
+    raw_cid = args.get("conversation_id")
+    conversation_id: Optional[str] = None
+    if raw_cid is not None:
+        if not isinstance(raw_cid, str):
+            raise ValueError("conversation_id must be a string")
+        cid_clean = raw_cid.strip()
+        if cid_clean:
+            if not CONVERSATION_ID_RE.match(cid_clean):
+                raise ValueError(f"Invalid conversation_id format: {raw_cid!r}")
+            conversation_id = cid_clean
+
     return {
         "codex_bin": codex_bin,
         "cwd": cwd,
@@ -1710,6 +1749,7 @@ def validate_common_args(
         "web_search": web_search,
         "output_schema": output_schema,
         "request_id": request_id,
+        "conversation_id": conversation_id,
         "max_jobs": live_max_jobs,
         "secret_env": secret_env,
     }
@@ -1790,6 +1830,7 @@ def handle_codex_run(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext
         secret_env=cfg["secret_env"],
         git_context=git_ctx,
         request_id=cfg["request_id"],
+        conversation_id=cfg["conversation_id"],
         initial_thread_id=None,
         job_dir=job_dir,
         wait_seconds=cfg["wait_seconds"],
@@ -1845,6 +1886,8 @@ def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitConte
             reply_args["model"] = str(claimed["model"])
         if not reply_args.get("effort") and claimed.get("effort"):
             reply_args["effort"] = str(claimed["effort"])
+        if not reply_args.get("conversation_id") and claimed.get("conversation_id"):
+            reply_args["conversation_id"] = str(claimed["conversation_id"])
 
         cfg = validate_common_args(reply_args, default_effort=None, allow_worktree=False)
     except Exception:
@@ -1899,6 +1942,7 @@ def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitConte
         secret_env=cfg["secret_env"],
         git_context=git_ctx,
         request_id=cfg["request_id"],
+        conversation_id=cfg["conversation_id"],
         initial_thread_id=thread_id,
         job_dir=job_dir,
         wait_seconds=cfg["wait_seconds"],
@@ -2013,6 +2057,7 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
             secret_env=cfg["secret_env"],
             git_context=git_ctx,
             request_id=cfg["request_id"],
+            conversation_id=cfg["conversation_id"],
             initial_thread_id=None,
             job_dir=job_dir,
             wait_seconds=cfg["wait_seconds"],
@@ -2068,6 +2113,7 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
         secret_env=cfg["secret_env"],
         git_context=git_ctx,
         request_id=cfg["request_id"],
+        conversation_id=cfg["conversation_id"],
         initial_thread_id=None,
         job_dir=job_dir,
         wait_seconds=cfg["wait_seconds"],
@@ -2550,6 +2596,19 @@ def _build_job_detail_payload(
     snap["pretty_cwd"] = pretty_cwd
     snap["clean_steps"] = _clean_activity_steps(snap.get("recent_activity") or [])
 
+    agy_idx = _load_antigravity_index()
+    cid_map = _resolve_job_conversations_cached(
+        [(job_id, meta_for_title, snap.get("status") in TERMINAL_STATUSES)],
+        agy_idx,
+    )
+    scope_info = _classify_scope(
+        cwd=snap.get("cwd"),
+        repo_root=(snap.get("git_context") or {}).get("repo_root"),
+        conversation_id=cid_map.get(job_id),
+        agy_index=agy_idx,
+    )
+    snap.update(scope_info)
+
     stderr_path = job_dir / "stderr.log"
     st_tail = read_tail(stderr_path, max_lines=60)
     if st_tail:
@@ -2558,6 +2617,442 @@ def _build_job_detail_payload(
         snap.pop("stderr_tail", None)
 
     return snap
+
+
+_AGY_INDEX_LOCK = threading.Lock()
+_AGY_INDEX_CACHE: Tuple[float, Dict[str, Any]] = (0.0, {})
+_NON_PROJECT_IDS: Set[str] = {"", "outside-of-project", "default-cli-project"}
+
+
+def _get_antigravity_app_dir() -> Path:
+    override = os.environ.get("ANTIGRAVITY_APP_DATA_DIR", "").strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    return Path(os.path.expanduser("~/.gemini/antigravity"))
+
+
+def _load_antigravity_index() -> Dict[str, Any]:
+    """Read-only lookup of Antigravity's local `conversation_summaries.db` (Projects & Conversations).
+    Degrades cleanly to an empty index if the database is absent or inaccessible."""
+    global _AGY_INDEX_CACHE
+    if STATE_DIR != DEFAULT_STATE_DIR and not os.environ.get("ANTIGRAVITY_APP_DATA_DIR"):
+        return {"conversations": {}, "projects_by_id": {}, "project_roots_sorted": [], "known_projects": []}
+
+    now = time.monotonic()
+    with _AGY_INDEX_LOCK:
+        cached_ts, cached_val = _AGY_INDEX_CACHE
+        if cached_val and (now - cached_ts) < 4.0:
+            return cached_val
+
+    app_dir = _get_antigravity_app_dir()
+    db_path = app_dir / "conversation_summaries.db"
+    empty: Dict[str, Any] = {
+        "conversations": {},
+        "projects_by_id": {},
+        "project_roots_sorted": [],
+        "known_projects": [],
+    }
+    if not db_path.is_file() or db_path.is_symlink():
+        return empty
+
+    conversations: Dict[str, Dict[str, Any]] = {}
+    projects_by_id: Dict[str, Dict[str, Any]] = {}
+    project_all_roots: Dict[str, List[str]] = {}
+    bare_project_ids: Set[str] = set()
+    home = os.path.expanduser("~").rstrip("/")
+
+    try:
+        resolved_db = db_path.resolve()
+        db_uri_ro = f"file:{urllib.parse.quote(str(resolved_db))}?mode=ro"
+
+        def _fetch_rows(uri: str) -> List[Any]:
+            con = sqlite3.connect(uri, uri=True, timeout=0.4)
+            try:
+                return con.execute(
+                    "SELECT conversation_id, title, project_id, workspace_uris FROM conversation_summaries"
+                ).fetchall()
+            finally:
+                con.close()
+
+        try:
+            rows = _fetch_rows(db_uri_ro)
+        except sqlite3.OperationalError:
+            # In a read-only parent directory with no WAL/SHM sidecars present, SQLite WAL mode
+            # raises OperationalError on first SELECT unless `immutable=1` is set.
+            wal_exists = Path(str(resolved_db) + "-wal").exists() or Path(str(resolved_db) + "-shm").exists()
+            if wal_exists:
+                raise
+            rows = _fetch_rows(db_uri_ro + "&immutable=1")
+
+        for cid_raw, title_raw, pid_raw, wuris_raw in rows:
+            cid = str(cid_raw or "").strip()
+            if not cid:
+                continue
+            pid = str(pid_raw or "").strip()
+            title = str(title_raw or "").strip()
+            roots: List[str] = []
+            if wuris_raw:
+                try:
+                    parsed_uris = json.loads(wuris_raw)
+                    if isinstance(parsed_uris, list):
+                        for u in parsed_uris:
+                            if not isinstance(u, str):
+                                continue
+                            sp = urllib.parse.urlsplit(u)
+                            if sp.scheme == "file" and sp.netloc in ("", "localhost"):
+                                rp = urllib.parse.unquote(sp.path).rstrip("/")
+                                if rp and rp not in roots:
+                                    roots.append(rp)
+                except Exception:
+                    pass
+
+            conversations[cid] = {
+                "conversation_id": cid,
+                "title": title,
+                "project_id": pid,
+                "roots": roots,
+            }
+            if pid not in _NON_PROJECT_IDS:
+                if roots:
+                    bucket = project_all_roots.setdefault(pid, [])
+                    for rp in roots:
+                        if rp not in bucket:
+                            bucket.append(rp)
+                    if pid not in projects_by_id:
+                        primary = roots[0]
+                        pretty = ("~" + primary[len(home) :]) if (home and primary.startswith(home + "/")) else primary
+                        projects_by_id[pid] = {
+                            "project_id": pid,
+                            "name": Path(primary).name or pid[:8],
+                            "root": primary,
+                            "pretty_root": pretty,
+                        }
+                else:
+                    bare_project_ids.add(pid)
+
+        for pid in bare_project_ids:
+            if pid not in projects_by_id:
+                projects_by_id[pid] = {
+                    "project_id": pid,
+                    "name": f"Project {pid[:8]}",
+                    "root": "",
+                    "pretty_root": None,
+                }
+    except Exception:
+        return empty
+
+    root_tuples: List[Tuple[str, str, str, Optional[str]]] = []
+    for pid, rlist in project_all_roots.items():
+        pinfo = projects_by_id.get(pid)
+        if not pinfo:
+            continue
+        for rp in rlist:
+            pretty_rp = ("~" + rp[len(home) :]) if (home and rp.startswith(home + "/")) else rp
+            root_tuples.append((rp, pid, pinfo["name"], pretty_rp))
+
+    project_roots_sorted = sorted(
+        root_tuples,
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    known_projects = sorted(
+        (p for p in projects_by_id.values() if p.get("root")),
+        key=lambda p: p["name"].lower(),
+    )
+    result = {
+        "conversations": conversations,
+        "projects_by_id": projects_by_id,
+        "project_roots_sorted": project_roots_sorted,
+        "known_projects": known_projects,
+    }
+    with _AGY_INDEX_LOCK:
+        _AGY_INDEX_CACHE = (now, result)
+    return result
+
+
+_ATTRIBUTION_SCHEMA_VERSION = 3
+
+
+def _extract_agy_brain_cid(cwd_str: str, agy_brain_dir: Path) -> Optional[str]:
+    if not cwd_str:
+        return None
+    try:
+        resolved_cwd = Path(cwd_str).resolve()
+        resolved_brain = agy_brain_dir.resolve()
+        rel = resolved_cwd.relative_to(resolved_brain)
+        if rel.parts and CONVERSATION_ID_RE.match(rel.parts[0]):
+            return rel.parts[0]
+    except Exception:
+        return None
+    return None
+
+
+def _is_transcript_ownership_line(line: str, jid: str) -> bool:
+    """True only when `line` records an individual job receipt (`"job_id": "<jid>"`),
+    rejecting multi-job observer payloads (`recent_jobs`, `total_retained_jobs`, `state_dir`)."""
+    if jid not in line:
+        return False
+    if (
+        '"recent_jobs"' in line
+        or '\\"recent_jobs\\"' in line
+        or '"total_retained_jobs"' in line
+        or '\\"total_retained_jobs\\"' in line
+        or '"state_dir"' in line
+        or '\\"state_dir\\"' in line
+    ):
+        return False
+    return bool(re.search(r'\\?"job_id\\?"\s*:\s*\\?"' + re.escape(jid) + r'\\?"', line))
+
+
+def _resolve_job_conversations_cached(
+    job_metas: List[Tuple[str, Dict[str, Any], bool]],
+    agy_index: Dict[str, Any],
+) -> Dict[str, str]:
+    """Map `job_id -> conversation_id` in O(1) from `meta.json` or `attribution.json` (schema v3),
+    performing an incremental earliest-ownership scan over `brain/*/.system_generated/logs/transcript.jsonl`
+    ONLY for uncached jobs."""
+    del agy_index
+    resolved: Dict[str, str] = {}
+    is_isolated_test = STATE_DIR != DEFAULT_STATE_DIR and not os.environ.get("ANTIGRAVITY_APP_DATA_DIR")
+    brain_dir = _get_antigravity_app_dir() / "brain"
+    needs_cache: List[Tuple[str, Dict[str, Any], bool]] = []
+
+    for jid, meta, is_term in job_metas:
+        explicit_cid = str(meta.get("conversation_id") or "").strip()
+        if explicit_cid:
+            resolved[jid] = explicit_cid
+            continue
+
+        if not is_isolated_test:
+            brain_cid = _extract_agy_brain_cid(str(meta.get("cwd") or ""), brain_dir)
+            if brain_cid:
+                resolved[jid] = brain_cid
+                continue
+
+        needs_cache.append((jid, meta, is_term))
+
+    if not needs_cache or is_isolated_test:
+        return resolved
+
+    raw_cache = read_json_optional(STATE_DIR / "attribution.json") or {}
+    cached_map: Dict[str, Any] = raw_cache if raw_cache.get("_schema") == _ATTRIBUTION_SCHEMA_VERSION else {}
+
+    # Compute latest transcript mtime cheaply so negative misses retry automatically whenever transcripts advance
+    transcript_entries: List[Tuple[float, str, Path]] = []
+    max_transcript_mtime = 0.0
+    if brain_dir.is_dir() and not brain_dir.is_symlink():
+        try:
+            for cdir in brain_dir.iterdir():
+                if not cdir.is_dir() or cdir.is_symlink():
+                    continue
+                tp = cdir / ".system_generated" / "logs" / "transcript.jsonl"
+                if tp.is_file() and not tp.is_symlink():
+                    try:
+                        mt = tp.stat().st_mtime
+                        transcript_entries.append((mt, cdir.name, tp))
+                        if mt > max_transcript_mtime:
+                            max_transcript_mtime = mt
+                    except OSError:
+                        continue
+        except OSError:
+            transcript_entries = []
+
+    now_epoch = time.time()
+    pending_created: Dict[str, float] = {}
+    for jid, meta, is_term in needs_cache:
+        created_at = float(meta.get("created_at") or meta.get("started_at") or 0.0)
+        ref_time = float(meta.get("finished_at") or created_at or 0.0)
+        entry = cached_map.get(jid)
+        if isinstance(entry, str) and entry:
+            resolved[jid] = entry
+            continue
+        if isinstance(entry, dict):
+            miss_mtime = float(entry.get("miss_mtime") or 0.0)
+            if is_term and (now_epoch - ref_time) > 120.0 and max_transcript_mtime <= miss_mtime:
+                continue
+        elif jid in cached_map and entry == "":
+            if is_term and (now_epoch - ref_time) > 120.0:
+                continue
+
+        pending_created[jid] = created_at
+
+    if not pending_created:
+        return resolved
+
+    min_created = min((ts for ts in pending_created.values() if ts > 0.0), default=0.0)
+    mtime_cutoff = max(0.0, min_created - 15.0)
+    best_hit: Dict[str, Tuple[str, str]] = {}  # jid -> (earliest_iso_created_at, cid)
+
+    pending_list = list(pending_created.keys())
+    for mt, cid, tp in transcript_entries:
+        if mt < mtime_cutoff:
+            continue
+        try:
+            text = tp.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            continue
+        present = [jid for jid in pending_list if jid in text]
+        if not present:
+            continue
+        for line in text.splitlines():
+            hit_here = [jid for jid in present if _is_transcript_ownership_line(line, jid)]
+            if not hit_here:
+                continue
+            iso_ts = "9999"
+            try:
+                ev_obj = json.loads(line)
+                if isinstance(ev_obj, dict) and ev_obj.get("created_at"):
+                    iso_ts = str(ev_obj["created_at"])
+            except Exception:
+                pass
+            for jid in hit_here:
+                prev = best_hit.get(jid)
+                if prev is None or iso_ts < prev[0]:
+                    best_hit[jid] = (iso_ts, cid)
+
+    newly_found: Dict[str, Any] = {}
+    for jid in pending_created:
+        if jid in best_hit:
+            cid_val = best_hit[jid][1]
+            newly_found[jid] = cid_val
+            resolved[jid] = cid_val
+        else:
+            newly_found[jid] = {"miss_mtime": round(max_transcript_mtime, 3)}
+
+    if newly_found or raw_cache.get("_schema") != _ATTRIBUTION_SCHEMA_VERSION:
+        def _save_attr(cur: Dict[str, Any]) -> Tuple[None, bool]:
+            dirty = False
+            if cur.get("_schema") != _ATTRIBUTION_SCHEMA_VERSION:
+                cur.clear()
+                cur["_schema"] = _ATTRIBUTION_SCHEMA_VERSION
+                dirty = True
+            for k, v in newly_found.items():
+                existing_val = cur.get(k)
+                # Never overwrite an already-discovered non-empty conversation_id with a miss!
+                if isinstance(existing_val, str) and existing_val and not (isinstance(v, str) and v):
+                    continue
+                if existing_val != v:
+                    cur[k] = v
+                    dirty = True
+            return None, dirty
+
+        try:
+            _with_registry("attribution.json", _save_attr)
+        except Exception:
+            pass
+
+    return resolved
+
+
+def _classify_scope(
+    *,
+    cwd: Optional[str],
+    repo_root: Optional[str],
+    conversation_id: Optional[str],
+    agy_index: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Classify a run/session into Antigravity's native two-tier model:
+    - `scope_kind == 'project'`: Bound to an Antigravity Project (or standalone Git project)
+    - `scope_kind == 'conversation'`: Bound to a standalone (`outside-of-project`) Conversation"""
+    convs = agy_index.get("conversations") or {}
+    projs_by_id = agy_index.get("projects_by_id") or {}
+    roots_sorted = agy_index.get("project_roots_sorted") or []
+
+    cid = (conversation_id or "").strip() or None
+    conv_rec = convs.get(cid) if cid else None
+    conv_title = (conv_rec.get("title") or "").strip() if isinstance(conv_rec, dict) else ""
+
+    # 1. Deterministic attribution via owning Antigravity Conversation
+    if isinstance(conv_rec, dict):
+        pid = str(conv_rec.get("project_id") or "").strip()
+        if pid and pid not in _NON_PROJECT_IDS:
+            pinfo = projs_by_id.get(pid) or {
+                "name": f"Project {pid[:8]}",
+                "pretty_root": None,
+            }
+            return {
+                "scope_kind": "project",
+                "group_key": f"project:{pid}",
+                "group_label": pinfo["name"],
+                "group_subpath": pinfo.get("pretty_root"),
+                "project_id": pid,
+                "conversation_id": cid,
+                "conversation_title": conv_title or None,
+            }
+        # Standalone conversation (`outside-of-project`)
+        label = conv_title or (f"Conversation {cid[:8]}" if cid else "Standalone Conversation")
+        return {
+            "scope_kind": "conversation",
+            "group_key": f"conv:{cid}",
+            "group_label": label,
+            "group_subpath": None,
+            "project_id": None,
+            "conversation_id": cid,
+            "conversation_title": label,
+        }
+
+    # 2. Match against registered Antigravity Project roots (checking nested `cwd` BEFORE outer `repo_root`)
+    cwd_clean = str(cwd or "").rstrip("/")
+    repo_clean = str(repo_root or "").rstrip("/")
+    for cand_path in [p for p in (cwd_clean, repo_clean) if p]:
+        for root_path, pid, pname, pretty_root in roots_sorted:
+            if root_path and (cand_path == root_path or cand_path.startswith(root_path + "/")):
+                return {
+                    "scope_kind": "project",
+                    "group_key": f"project:{pid}",
+                    "group_label": pname,
+                    "group_subpath": pretty_root,
+                    "project_id": pid,
+                    "conversation_id": cid,
+                    "conversation_title": conv_title or None,
+                }
+
+    # If an explicit conversation_id was supplied (e.g. DB unavailable or unindexed new chat),
+    # keep all runs of that conversation together rather than splitting them by directory!
+    if cid:
+        label = conv_title or f"Conversation {cid[:8]}"
+        return {
+            "scope_kind": "conversation",
+            "group_key": f"conv:{cid}",
+            "group_label": label,
+            "group_subpath": None,
+            "project_id": None,
+            "conversation_id": cid,
+            "conversation_title": label,
+        }
+
+    # 3. Direct / CLI run with no conversation_id: group Git repos or ~/Projects/* as standalone projects
+    target_path = repo_clean or cwd_clean
+    home = os.path.expanduser("~").rstrip("/")
+    is_scratch_or_system = (
+        not target_path
+        or target_path == home
+        or target_path.startswith("/tmp")
+        or target_path.startswith("/private/tmp")
+        or "/.gemini/" in (target_path + "/")
+    )
+    if not is_scratch_or_system and (repo_clean or (home and target_path.startswith(home + "/Projects/"))):
+        base_path = str(repo_clean or target_path).rstrip("/")
+        pname, pretty = _format_project_label(base_path)
+        return {
+            "scope_kind": "project",
+            "group_key": f"project:path:{base_path}",
+            "group_label": pname,
+            "group_subpath": pretty,
+            "project_id": None,
+            "conversation_id": None,
+            "conversation_title": None,
+        }
+
+    return {
+        "scope_kind": "conversation",
+        "group_key": "conv:direct",
+        "group_label": "Direct Console Sessions",
+        "group_subpath": None,
+        "project_id": None,
+        "conversation_id": None,
+        "conversation_title": None,
+    }
 
 
 def _session_key_for_job(job_id: str, meta: Dict[str, Any]) -> str:
@@ -2589,6 +3084,12 @@ def _build_sessions_from_jobs(all_job_rows: List[Dict[str, Any]]) -> List[Dict[s
         total_elapsed = round(sum(float(r.get("elapsed_seconds") or 0.0) for r in ordered), 2)
         is_review = len(ordered) == 1 and first.get("mode") == "review"
 
+        # Prefer explicit conversation attribution, then any resolved project turn, then first turn
+        scope_src = (
+            next((r for r in ordered if r.get("conversation_id")), None)
+            or next((r for r in ordered if r.get("scope_kind") == "project"), None)
+            or first
+        )
         sessions.append(
             {
                 "session_id": sk,
@@ -2599,6 +3100,13 @@ def _build_sessions_from_jobs(all_job_rows: List[Dict[str, Any]]) -> List[Dict[s
                 "project": first.get("project") or latest.get("project") or "Workspace",
                 "pretty_cwd": first.get("pretty_cwd") or latest.get("pretty_cwd") or "~",
                 "cwd": first.get("cwd") or latest.get("cwd"),
+                "scope_kind": scope_src.get("scope_kind") or "conversation",
+                "group_key": scope_src.get("group_key") or "conv:direct",
+                "group_label": scope_src.get("group_label") or first.get("project") or "Workspace",
+                "group_subpath": scope_src.get("group_subpath"),
+                "project_id": scope_src.get("project_id"),
+                "conversation_id": scope_src.get("conversation_id"),
+                "conversation_title": scope_src.get("conversation_title"),
                 "status": status,
                 "active_job_id": active_job,
                 "turn_count": len(ordered),
@@ -2645,6 +3153,12 @@ def _build_session_detail_payload(
             "project": turn.get("project"),
             "pretty_cwd": turn.get("pretty_cwd"),
             "cwd": turn.get("cwd"),
+            "scope_kind": turn.get("scope_kind"),
+            "group_key": turn.get("group_key"),
+            "group_label": turn.get("group_label"),
+            "group_subpath": turn.get("group_subpath"),
+            "conversation_id": turn.get("conversation_id"),
+            "conversation_title": turn.get("conversation_title"),
             "is_preview": is_preview,
             "turns": [turn],
         }
@@ -2689,6 +3203,11 @@ def _build_session_detail_payload(
         for _, _, d in matched_dirs
     ]
     first = turns[0]
+    scope_turn = (
+        next((t for t in turns if t.get("conversation_id")), None)
+        or next((t for t in turns if t.get("scope_kind") == "project"), None)
+        or first
+    )
     return {
         "session_id": sid,
         "thread_id": target_tid,
@@ -2696,6 +3215,12 @@ def _build_session_detail_payload(
         "project": first.get("project"),
         "pretty_cwd": first.get("pretty_cwd"),
         "cwd": first.get("cwd"),
+        "scope_kind": scope_turn.get("scope_kind"),
+        "group_key": scope_turn.get("group_key"),
+        "group_label": scope_turn.get("group_label"),
+        "group_subpath": scope_turn.get("group_subpath"),
+        "conversation_id": scope_turn.get("conversation_id"),
+        "conversation_title": scope_turn.get("conversation_title"),
         "is_preview": is_preview,
         "turns": turns,
     }
@@ -2725,6 +3250,7 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
         resolve_job_dir(requested_job_id)
 
     engine = _build_engine_info()
+    agy_idx = _load_antigravity_index()
 
     all_dirs = _list_sorted_job_dirs()
     all_job_rows: List[Dict[str, Any]] = []
@@ -2739,11 +3265,20 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
         now = time.time()
         with JOBS_LOCK:
             live_map = dict(LIVE_JOBS)
+        loaded_metas: List[Tuple[Path, Dict[str, Any]]] = []
         for d in all_dirs:
             meta = read_json_optional(d / "meta.json")
             if not meta:
                 continue
             meta = reconcile_orphaned_job_if_needed(d, meta, live_map.get(d.name))
+            loaded_metas.append((d, meta))
+
+        cid_map = _resolve_job_conversations_cached(
+            [(d.name, m, m.get("status") in TERMINAL_STATUSES) for d, m in loaded_metas],
+            agy_idx,
+        )
+
+        for d, meta in loaded_metas:
             total_retained += 1
             st = meta.get("status")
             if st in ("starting", "running"):
@@ -2763,6 +3298,12 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
             elapsed = round(max(0.0, (float(fin) if fin is not None else now) - started), 2)
             proj_name, pretty_cwd = _format_project_label(meta.get("cwd"))
             human_title = _extract_human_title(d, meta)
+            scope_info = _classify_scope(
+                cwd=meta.get("cwd"),
+                repo_root=(meta.get("git_context") or {}).get("repo_root"),
+                conversation_id=cid_map.get(d.name),
+                agy_index=agy_idx,
+            )
             row_obj = {
                 "job_id": d.name,
                 "session_id": _session_key_for_job(d.name, meta),
@@ -2782,6 +3323,7 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
                 "pretty_cwd": pretty_cwd,
                 "title": human_title,
                 "prompt_preview": human_title,
+                **scope_info,
             }
             all_job_rows.append(row_obj)
             if len(jobs) < limit:
@@ -2852,6 +3394,7 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
             "completed_count": completed_count,
             "review_count": review_count,
         },
+        "known_projects": agy_idx.get("known_projects") or [],
         "sessions": sessions[:limit],
         "jobs": jobs,
         "threads": threads_list,
@@ -3014,6 +3557,10 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional caller-generated idempotency key; retrying the same request_id attaches to the existing job instead of launching a duplicate.",
                 },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional Antigravity Conversation ID from <user_information> so the Co console groups this session under its owning Project or Conversation.",
+                },
                 "wait_seconds": {
                     "type": "integer",
                     "default": DEFAULT_WAIT_SECONDS,
@@ -3084,6 +3631,10 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional caller-generated idempotency key.",
                 },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional Antigravity Conversation ID from <user_information>.",
+                },
                 "wait_seconds": {
                     "type": "integer",
                     "default": DEFAULT_WAIT_SECONDS,
@@ -3146,6 +3697,10 @@ TOOLS: List[Dict[str, Any]] = [
                 "request_id": {
                     "type": "string",
                     "description": "Optional caller-generated idempotency key.",
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional Antigravity Conversation ID from <user_information>.",
                 },
                 "wait_seconds": {
                     "type": "integer",
@@ -3432,10 +3987,27 @@ def execute_tool_payload(params: Dict[str, Any], wait_ctx: Optional[RequestWaitC
         and data.get("status") in ("failed", "exited_unknown")
     )
     if name == "codex_console" and isinstance(data, dict):
-        # Model-facing text summarizes status/metadata ONLY (omitting cross-workspace prompt/title text),
+        # Model-facing text exposes an explicit minimal allowlist of operational status fields ONLY
+        # (never cross-workspace project names, filesystem paths, conversation IDs/titles, or prompts),
         # while structuredContent delivers the full interactive UI payload to the Co iframe.
+        allowed_job_fields = (
+            "job_id",
+            "session_id",
+            "mode",
+            "status",
+            "thread_id",
+            "turn_index",
+            "ephemeral",
+            "worktree",
+            "effort",
+            "model",
+            "sandbox",
+            "started_at",
+            "elapsed_seconds",
+            "scope_kind",
+        )
         sanitized_recent = [
-            {k: v for k, v in j.items() if k not in ("prompt_preview", "title")}
+            {k: j[k] for k in allowed_job_fields if k in j}
             for j in (data.get("jobs") or [])[:15]
             if isinstance(j, dict)
         ]

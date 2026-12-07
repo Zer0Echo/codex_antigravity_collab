@@ -12,7 +12,7 @@ description: >-
 
 # Codex Collaboration SOP (Gemini Orchestrator -> GPT Specialist)
 
-This plugin (**Co [27] — Codex Collab**) connects Antigravity (Gemini) to the local OpenAI Codex CLI (`codex`) through a zero-dependency **Hardened Hybrid Sync/Async MCP Bridge** (`codex_collab`, `v1.7.0`) with an interactive **Co** Session Timeline console in the Left Sidebar and Side Pane.
+This plugin (**Co [27] — Codex Collab**) connects Antigravity (Gemini) to the local OpenAI Codex CLI (`codex`) through a zero-dependency **Hardened Hybrid Sync/Async MCP Bridge** (`codex_collab`, `v1.8.0`) with an interactive **Co** Session Timeline console in the Left Sidebar and Side Pane organized natively by Antigravity **Projects** and standalone **Conversations**.
 
 ## 1. Available MCP Tools
 
@@ -26,9 +26,9 @@ Locate the MCP server whose name ends with `codex_collab` (plugin-namespaced, e.
 | `codex_wait` | Block up to `timeout_seconds` (max `150s`) | Cleanly waits on a running `job_id` and returns final output or fresh progress events. |
 | `codex_status` | Non-blocking peek or job listing | Pass `job_id` to inspect live progress/artifacts; omit `job_id` to list recent jobs. |
 | `codex_cancel` | Abort a running background job | Verified process-group termination (`SIGTERM` -> `SIGKILL`); safe no-op on already finished jobs. |
-| `codex_console` | Open/refresh the **Co** UI console | Opens or updates the interactive **Co** Side Pane / Left Sidebar MCP App showing live jobs, retained audit receipts, and active threads. |
+| `codex_console` | Open/refresh the **Co** UI console | Opens or updates the interactive **Co** Side Pane / Left Sidebar MCP App organized into native **Projects** and **Conversations** folders. |
 
-All job logs, prompts, JSONL event streams, and final outputs persist privately (`0700`/`0600`) under `~/.gemini/codex-collab-jobs/<job_id>/`.
+All job logs, prompts, JSONL event streams, and final outputs persist privately (`0700`/`0600`) under `~/.gemini/codex-collab-jobs/<job_id>/`. Whenever `Conversation ID` is available in `<user_information>`, pass `conversation_id="<uuid>"` on `codex_run`, `codex_reply`, and `codex_review` so the **Co** console binds each session to its exact Antigravity Project or standalone Conversation at launch (`O(1)`).
 
 ---
 

@@ -5,7 +5,7 @@
 </p>
 
 > **Co [27]: Your independent second-opinion reasoning partner in Google Antigravity.**  
-> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **OpenAI Codex (GPT)** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a minimalist **Left Sidebar** & **Side Pane** Session Timeline Reader (`v1.7.0`).
+> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **OpenAI Codex (GPT)** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a minimalist **Left Sidebar** & **Side Pane** Session Timeline Reader organized natively by Antigravity **Projects** and **Conversations** (`v1.8.0`).
 
 ---
 
@@ -16,7 +16,8 @@
 3. **Cross-Machine Portable**: Automatically discovers `codex` across macOS (Apple Silicon / Intel Homebrew) and Linux (`npm-global`, `nvm`, `fnm`, `volta`, `~/.local/bin`, `~/.cargo/bin`), prepending the resolved sibling `node` directory to child `PATH` with zero hardcoded personal paths.
 4. **Session Timeline Reader (`Co` Left Sidebar & Side Pane MCP App)**:
    - Appears directly under **Plugins -> `Co`** in the Antigravity **Left Sidebar** (`global` entrypoint) and in the conversation **Side Pane** (`aux_pane` entrypoint), adhering to the open `io.modelcontextprotocol/ui` specification;
-   - Automatically groups multi-turn `codex_run` + `codex_reply` chains (`Turn 1 -> Turn 2 -> Turn 3`) into continuous conversation timelines with clean human-extracted titles (zero raw UUIDs or boilerplate headers), GFM Markdown rendering (`marked`) with clickable local file chips and `PROVEN` / `STATIC` pills, collapsible prompt & tool-check disclosures, instant `max` / `ultra` toggle, and `+ New` background session launcher.
+   - **Native Antigravity `Projects` vs `Conversations` Hierarchy**: Every Codex session binds deterministically to its owning Antigravity **Project** or standalone (`outside-of-project`) **Conversation** via `conversation_id` (`O(1)` at spawn, with read-only SQLite + earliest-appearance transcript resolution for legacy runs), organized into a two-section collapsible tree (**`PROJECTS`** and **`CONVERSATIONS`**) with origin chat subtitles and header breadcrumbs;
+   - Automatically groups multi-turn `codex_run` + `codex_reply` chains (`Turn 1 -> Turn 2 -> Turn 3`) into continuous conversation timelines with clean human-extracted titles (zero raw UUIDs or boilerplate headers), GFM Markdown rendering (`marked`) with clickable local file chips and `PROVEN` / `STATIC` pills, collapsible prompt & tool-check disclosures, instant `max` / `ultra` toggle, and `+ New` background session launcher with an Antigravity Project quick-picker.
 5. **Production-Hardened State & Security**:
    - Strict `0700` directory / `0600` file permissions and confined `job_id` path resolution under `~/.gemini/codex-collab-jobs/`;
    - Cross-process `fcntl.flock` locking with a monotonic state machine (`starting` -> `running` -> terminal) and read-only status snapshots;
@@ -128,6 +129,7 @@ EOF
 | `codex_wait` | Wait on a background job | Monotonic timeout budget (up to `150s` per call) with early wakeup on MCP `notifications/cancelled`. |
 | `codex_status` | Inspect progress or list jobs | Read-only live JSONL event summary for a `job_id`, or fast metadata listing when `job_id` is omitted. |
 | `codex_cancel` | Cancel a running job | Idempotent no-op on finished jobs; verified process-group `SIGTERM` -> `SIGKILL` termination on active jobs. |
+| `codex_console` | Open/refresh the **Co** UI console | Serves the interactive **Co** Left Sidebar & Side Pane MCP App grouped into native Antigravity **Projects** and **Conversations** folders, while stripping cross-workspace titles/prompts from model-facing text. |
 
 ---
 
@@ -167,7 +169,7 @@ Following the **`Builder != Referee`** principle (cross-model-family independent
 
 ```text
 codex-collab/
-├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v1.7.0)
+├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v1.8.0)
 ├── mcp_config.json                             # MCP server & live model/effort defaults
 ├── assets/
 │   └── logo.svg                                # Periodic Table [27 Co] vector icon (light & dark themes)

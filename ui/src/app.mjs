@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { Marked } from "marked";
 
-const APP_VERSION = "1.7.0";
+const APP_VERSION = "1.8.0";
 const EFFORT_CHOICES = ["max", "ultra", "xhigh", "high", "medium", "low"];
 
 const state = {
@@ -22,6 +22,7 @@ const state = {
     total_retained_jobs: 0,
     active_count: 0,
   },
+  knownProjects: [],
   sessions: [],
   selectedSessionId: null,
   selectionEpoch: 0,
@@ -29,6 +30,8 @@ const state = {
   loadingSessionId: null,
   filterMode: "all", // "all" | "active" | "threads" | "reviews"
   searchQuery: "",
+  collapsedGroups: {}, // group_key -> boolean (user-controlled collapse map)
+  groupsInitialized: false,
   expandedPrompts: {}, // job_id -> true
   expandedSteps: {}, // job_id -> true
   showTechInfo: false,
@@ -260,8 +263,31 @@ function ingestDashboardPayload(payload, opts = {}) {
 
   if (payload.engine) state.engine = { ...state.engine, ...payload.engine };
   if (payload.inventory) state.inventory = { ...state.inventory, ...payload.inventory };
+  if (Array.isArray(payload.known_projects)) {
+    state.knownProjects = payload.known_projects;
+  }
   if (Array.isArray(payload.sessions)) {
     state.sessions = payload.sessions;
+    // Propagate fresh ownership/title metadata into already-cached session details
+    for (const s of state.sessions) {
+      const cachedDet = state.sessionCache[s.session_id];
+      if (cachedDet) {
+        for (const field of [
+          "scope_kind",
+          "group_key",
+          "group_label",
+          "group_subpath",
+          "conversation_id",
+          "conversation_title",
+          "title",
+          "project",
+          "pretty_cwd",
+          "cwd",
+        ]) {
+          if (s[field] !== undefined) cachedDet[field] = s[field];
+        }
+      }
+    }
   }
 
   if (!userSwitchedMidFlight) {
@@ -272,6 +298,25 @@ function ingestDashboardPayload(payload, opts = {}) {
         payload.selected_session_id ||
         (state.sessions.length > 0 ? state.sessions[0].session_id : null);
     }
+  }
+
+  // Initialize sensible collapse defaults once if there are many groups
+  if (!state.groupsInitialized && state.sessions.length > 0) {
+    state.groupsInitialized = true;
+    const seenOrder = [];
+    for (const s of state.sessions) {
+      const gk = s.group_key || `conv:${s.project || "direct"}`;
+      if (!seenOrder.includes(gk)) seenOrder.push(gk);
+    }
+    if (seenOrder.length > 7) {
+      seenOrder.slice(4).forEach((gk) => {
+        state.collapsedGroups[gk] = true;
+      });
+    }
+  }
+  if (fromToolResult && state.selectedSessionId) {
+    const sel = state.sessions.find((s) => s.session_id === state.selectedSessionId);
+    if (sel?.group_key) delete state.collapsedGroups[sel.group_key];
   }
 
   if (payload.selected_session && payload.selected_session.session_id) {
@@ -466,11 +511,20 @@ async function handleLaunchTask(formValues) {
 
 function formatSessionAsMarkdown(sessionDetail) {
   if (!sessionDetail || !Array.isArray(sessionDetail.turns)) return "";
-  const lines = [
-    `# ${sessionDetail.title || "Co Session"}`,
-    `Project: \`${sessionDetail.pretty_cwd || sessionDetail.project || "~"}\``,
-    "",
-  ];
+  const prettyDir = sessionDetail.pretty_cwd || sessionDetail.project || "~";
+  const scopeLine =
+    sessionDetail.scope_kind === "project"
+      ? `Project: \`${
+          sessionDetail.group_label || sessionDetail.project || "Workspace"
+        }\` (\`${prettyDir}\`)${
+          sessionDetail.conversation_title
+            ? ` · Conversation: ${sessionDetail.conversation_title}`
+            : ""
+        }`
+      : `Conversation: ${
+          sessionDetail.conversation_title || sessionDetail.group_label || "Standalone"
+        } (\`${prettyDir}\`)`;
+  const lines = [`# ${sessionDetail.title || "Co Session"}`, scopeLine, ""];
   sessionDetail.turns.forEach((t, idx) => {
     const label =
       sessionDetail.turns.length > 1
@@ -538,6 +592,8 @@ function getFilteredSessions() {
     const hay = [
       s.title,
       s.latest_title,
+      s.group_label,
+      s.conversation_title,
       s.project,
       s.pretty_cwd,
       s.model,
@@ -549,6 +605,44 @@ function getFilteredSessions() {
       .toLowerCase();
     return hay.includes(q);
   });
+}
+
+function partitionSessionGroups(sessions) {
+  const projectMap = new Map();
+  const convMap = new Map();
+
+  for (const s of sessions) {
+    const isProj = s.scope_kind === "project";
+    const gk =
+      s.group_key ||
+      (isProj ? `project:${s.project || "workspace"}` : `conv:${s.conversation_id || "direct"}`);
+    const label =
+      s.group_label ||
+      (isProj ? s.project || "Project" : s.conversation_title || "Standalone Conversation");
+    const targetMap = isProj ? projectMap : convMap;
+    if (!targetMap.has(gk)) {
+      targetMap.set(gk, {
+        key: gk,
+        scopeKind: isProj ? "project" : "conversation",
+        label,
+        subpath: s.group_subpath || null,
+        updatedAt: Number(s.updated_at || 0),
+        runningCount: 0,
+        items: [],
+      });
+    }
+    const g = targetMap.get(gk);
+    g.items.push(s);
+    const ts = Number(s.updated_at || 0);
+    if (ts > g.updatedAt) g.updatedAt = ts;
+    if (isActiveStatus(s.status)) g.runningCount += 1;
+  }
+
+  const sortGroups = (arr) => arr.sort((a, b) => b.updatedAt - a.updatedAt);
+  return {
+    projectGroups: sortGroups(Array.from(projectMap.values())),
+    conversationGroups: sortGroups(Array.from(convMap.values())),
+  };
 }
 
 function buildTopbarHtml() {
@@ -601,6 +695,98 @@ function buildTopbarHtml() {
   `;
 }
 
+function buildSessionItemHtml(s, groupScopeKind, groupLabel) {
+  const selected = s.session_id === state.selectedSessionId;
+  const running = isActiveStatus(s.status);
+  const failed = ["failed", "exited_unknown"].includes(s.status);
+  const turns = Number(s.turn_count || 1);
+
+  let kindTag = "";
+  if (running) {
+    kindTag = `<span class="mini-tag mini-tag-live"><span class="live-dot"></span>Running</span>`;
+  } else if (failed) {
+    kindTag = `<span class="mini-tag mini-tag-err">Failed</span>`;
+  } else if (turns > 1) {
+    kindTag = `<span class="mini-tag mini-tag-turns">${turns} turns</span>`;
+  } else if (s.kind === "review") {
+    kindTag = `<span class="mini-tag">Review</span>`;
+  }
+
+  // Inside a Project folder, show which Antigravity chat spawned it (plus subfolder if nested);
+  // inside a standalone Conversation folder, show the working directory name.
+  let contextLabel = "";
+  if (groupScopeKind === "project") {
+    const subFolder =
+      s.project && s.project !== groupLabel && s.project !== "Home" ? s.project : "";
+    if (s.conversation_title && subFolder) {
+      contextLabel = `${s.conversation_title} · ${subFolder}`;
+    } else {
+      contextLabel = s.conversation_title || subFolder || "Direct run";
+    }
+  } else {
+    contextLabel = s.project || "Workspace";
+  }
+
+  return `
+    <div class="session-item ${selected ? "session-active" : ""}" data-select-session="${escapeHtml(
+    s.session_id
+  )}">
+      <div class="session-meta">
+        <div class="session-tags">
+          <span class="proj-label" title="${escapeHtml(contextLabel)}">${escapeHtml(
+    contextLabel
+  )}</span>
+          ${kindTag}
+        </div>
+        <span class="session-age">${formatRelativeShort(s.updated_at)}</span>
+      </div>
+      <div class="session-title">${escapeHtml(s.title)}</div>
+      ${
+        s.latest_title && turns > 1
+          ? `<div class="session-sub">↳ ${escapeHtml(s.latest_title)}</div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function buildGroupFolderHtml(group, forceExpand) {
+  const isCollapsed = !forceExpand && Boolean(state.collapsedGroups[group.key]);
+  const hasSelected = group.items.some((s) => s.session_id === state.selectedSessionId);
+  const iconSvg =
+    group.scopeKind === "project"
+      ? `<svg class="group-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h2.8l1.4 1.5h4.8A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>`
+      : `<svg class="group-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3.5h10A1.5 1.5 0 0 1 14.5 5v5a1.5 1.5 0 0 1-1.5 1.5H6l-3.2 2.3V11.5H3A1.5 1.5 0 0 1 1.5 10V5A1.5 1.5 0 0 1 3 3.5Z"/></svg>`;
+
+  return `
+    <div class="tree-group ${isCollapsed ? "tree-group-collapsed" : ""}">
+      <button
+        type="button"
+        class="group-header ${hasSelected && isCollapsed ? "group-header-selected" : ""}"
+        ${forceExpand ? "" : `data-toggle-group="${escapeHtml(group.key)}"`}
+        title="${escapeHtml(group.subpath || group.label)}"
+      >
+        <span class="group-chevron">${isCollapsed ? "▸" : "▾"}</span>
+        ${iconSvg}
+        <span class="group-name">${escapeHtml(group.label)}</span>
+        <span class="group-right">
+          ${group.runningCount > 0 ? '<span class="live-dot"></span>' : ""}
+          <span class="group-count">${group.items.length}</span>
+        </span>
+      </button>
+      ${
+        isCollapsed
+          ? ""
+          : `<div class="group-children">
+               ${group.items
+                 .map((s) => buildSessionItemHtml(s, group.scopeKind, group.label))
+                 .join("")}
+             </div>`
+      }
+    </div>
+  `;
+}
+
 function buildSidebarHtml() {
   const filtered = getFilteredSessions();
   const activeCount = state.sessions.filter((s) => isActiveStatus(s.status)).length;
@@ -611,55 +797,40 @@ function buildSidebarHtml() {
     ["reviews", "Reviews"],
   ];
 
-  const listHtml =
-    filtered.length === 0
-      ? `
-        <div class="sidebar-empty">
-          <p>No sessions match.</p>
-        </div>
-      `
-      : filtered
-          .map((s) => {
-            const selected = s.session_id === state.selectedSessionId;
-            const running = isActiveStatus(s.status);
-            const failed = ["failed", "exited_unknown"].includes(s.status);
-            const turns = Number(s.turn_count || 1);
+  const forceExpand = Boolean(state.searchQuery.trim()) || state.filterMode === "active";
+  const { projectGroups, conversationGroups } = partitionSessionGroups(filtered);
 
-            let kindTag = "";
-            if (running) {
-              kindTag = `<span class="mini-tag mini-tag-live"><span class="live-dot"></span>Running</span>`;
-            } else if (failed) {
-              kindTag = `<span class="mini-tag mini-tag-err">Failed</span>`;
-            } else if (turns > 1) {
-              kindTag = `<span class="mini-tag mini-tag-turns">${turns} turns</span>`;
-            } else if (s.kind === "review") {
-              kindTag = `<span class="mini-tag">Review</span>`;
-            }
-
-            return `
-              <div class="session-item ${selected ? "session-active" : ""}" data-select-session="${escapeHtml(
-              s.session_id
-            )}">
-                <div class="session-meta">
-                  <div class="session-tags">
-                    <span class="proj-label">${escapeHtml(s.project || "Workspace")}</span>
-                    ${kindTag}
-                  </div>
-                  <span class="session-age">${formatRelativeShort(s.updated_at)}</span>
-                </div>
-                <div class="session-title">${escapeHtml(s.title)}</div>
-                ${
-                  s.latest_title && turns > 1
-                    ? `<div class="session-sub">&↳ ${escapeHtml(s.latest_title)}</div>`.replace(
-                        "&↳",
-                        "↳"
-                      )
-                    : ""
-                }
-              </div>
-            `;
-          })
-          .join("");
+  let listHtml = "";
+  if (filtered.length === 0) {
+    listHtml = `
+      <div class="sidebar-empty">
+        <p>No sessions match.</p>
+      </div>
+    `;
+  } else {
+    if (projectGroups.length > 0) {
+      listHtml += `
+        <section class="tree-section">
+          <div class="section-heading">
+            <span>Projects</span>
+            <span class="section-heading-count">${projectGroups.length}</span>
+          </div>
+          ${projectGroups.map((g) => buildGroupFolderHtml(g, forceExpand)).join("")}
+        </section>
+      `;
+    }
+    if (conversationGroups.length > 0) {
+      listHtml += `
+        <section class="tree-section">
+          <div class="section-heading">
+            <span>Conversations</span>
+            <span class="section-heading-count">${conversationGroups.length}</span>
+          </div>
+          ${conversationGroups.map((g) => buildGroupFolderHtml(g, forceExpand)).join("")}
+        </section>
+      `;
+    }
+  }
 
   return `
     <div class="sidebar-controls">
@@ -667,7 +838,7 @@ function buildSidebarHtml() {
         type="search"
         id="search-input"
         class="search-input"
-        placeholder="Search sessions or projects..."
+        placeholder="Search projects, chats, or sessions..."
         value="${escapeHtml(state.searchQuery)}"
       />
       <div class="filter-tabs">
@@ -893,6 +1064,45 @@ function buildReaderHtml() {
     summary.total_elapsed_seconds ||
     turns.reduce((acc, t) => acc + Number(t.elapsed_seconds || 0), 0);
 
+  const scopeKind = summary.scope_kind || detail.scope_kind || "conversation";
+  const groupLabel =
+    summary.group_label ||
+    detail.group_label ||
+    summary.project ||
+    detail.project ||
+    "Workspace";
+  const convTitle =
+    summary.conversation_title || detail.conversation_title || "";
+  const prettyCwd = summary.pretty_cwd || detail.pretty_cwd || "~";
+
+  const scopeCrumbHtml =
+    scopeKind === "project"
+      ? `
+          <span class="scope-pill scope-pill-project" title="${escapeHtml(
+            detail.group_subpath || summary.group_subpath || prettyCwd
+          )}">Project · ${escapeHtml(groupLabel)}</span>
+          ${
+            convTitle
+              ? `<span class="subtle-meta">›</span><span class="crumb-chat" title="Origin Antigravity conversation">${escapeHtml(
+                  convTitle
+                )}</span>`
+              : ""
+          }
+          <span class="subtle-meta">·</span>
+          <span class="crumb-proj" title="${escapeHtml(
+            detail.cwd || summary.cwd || ""
+          )}">${escapeHtml(prettyCwd)}</span>
+        `
+      : `
+          <span class="scope-pill scope-pill-conv" title="Standalone Antigravity conversation (outside Projects)">Conversation · ${escapeHtml(
+            convTitle || groupLabel
+          )}</span>
+          <span class="subtle-meta">·</span>
+          <span class="crumb-proj" title="${escapeHtml(
+            detail.cwd || summary.cwd || ""
+          )}">${escapeHtml(prettyCwd)}</span>
+        `;
+
   return `
     <div class="reader-scroll" id="reader-scroll">
       <div class="reader-column">
@@ -900,9 +1110,7 @@ function buildReaderHtml() {
           <div class="session-header-top">
             <div class="breadcrumb-row">
               <button type="button" class="link-btn mobile-only" id="btn-mobile-back">&larr; Sessions</button>
-              <span class="crumb-proj" title="${escapeHtml(
-                detail.cwd || summary.cwd || ""
-              )}">${escapeHtml(detail.pretty_cwd || summary.pretty_cwd || "~")}</span>
+              ${scopeCrumbHtml}
               <span class="subtle-meta">·</span>
               <span class="subtle-meta">${escapeHtml(
                 summary.model || turns[turns.length - 1]?.model || state.engine.default_model
@@ -986,8 +1194,16 @@ function buildReaderHtml() {
 function buildModalsHtml() {
   let html = "";
   if (state.launchModalOpen) {
+    const selectedSummary = state.sessions.find(
+      (s) => s.session_id === state.selectedSessionId
+    );
     const defaultCwd =
-      (state.sessions[0] && state.sessions[0].cwd) || "";
+      selectedSummary?.cwd ||
+      (state.knownProjects[0] && state.knownProjects[0].root) ||
+      (state.sessions[0] && state.sessions[0].cwd) ||
+      "";
+    const matchedProj = state.knownProjects.find((p) => p.root === defaultCwd);
+
     html += `
       <div class="modal-mask">
         <form class="modal-dialog" id="form-launch">
@@ -1017,9 +1233,30 @@ function buildModalsHtml() {
               </label>
             </div>
 
+            ${
+              state.knownProjects.length > 0
+                ? `
+              <label class="field">
+                <span>Antigravity Project</span>
+                <select id="launch-project-select">
+                  ${state.knownProjects
+                    .map(
+                      (p) =>
+                        `<option value="${escapeHtml(p.root)}" ${
+                          matchedProj && matchedProj.root === p.root ? "selected" : ""
+                        }>${escapeHtml(p.name)} (${escapeHtml(p.pretty_root)})</option>`
+                    )
+                    .join("")}
+                  <option value="__custom__" ${!matchedProj ? "selected" : ""}>Custom directory...</option>
+                </select>
+              </label>
+            `
+                : ""
+            }
+
             <label class="field">
-              <span>Project Directory</span>
-              <input type="text" name="cwd" value="${escapeHtml(
+              <span>Working Directory</span>
+              <input type="text" name="cwd" id="launch-cwd-input" value="${escapeHtml(
                 defaultCwd
               )}" placeholder="/path/to/project" required />
             </label>
@@ -1198,6 +1435,22 @@ function wireEvents() {
       return;
     }
 
+    if (target.dataset.toggleGroup) {
+      if (Boolean(state.searchQuery.trim()) || state.filterMode === "active") {
+        return;
+      }
+      const gk = target.dataset.toggleGroup;
+      state.collapsedGroups[gk] = !state.collapsedGroups[gk];
+      const sidebar = document.getElementById("sidebar-pane");
+      if (sidebar) {
+        const listScroll = document.getElementById("session-list")?.scrollTop ?? 0;
+        sidebar.innerHTML = buildSidebarHtml();
+        const nextList = document.getElementById("session-list");
+        if (nextList) nextList.scrollTop = listScroll;
+      }
+      return;
+    }
+
     if (target.dataset.filter) {
       state.filterMode = target.dataset.filter;
       renderApp();
@@ -1311,6 +1564,17 @@ function wireEvents() {
   });
 
   document.addEventListener("change", (e) => {
+    if (e.target && e.target.id === "launch-project-select") {
+      const val = e.target.value;
+      const cwdInp = document.getElementById("launch-cwd-input");
+      if (cwdInp && val && val !== "__custom__") {
+        cwdInp.value = val;
+      } else if (cwdInp && val === "__custom__") {
+        cwdInp.focus();
+      }
+      return;
+    }
+
     if (e.target && (e.target.id === "launch-kind" || e.target.id === "launch-scope")) {
       const kindEl = document.getElementById("launch-kind");
       const revWrap = document.getElementById("review-extra-fields");
