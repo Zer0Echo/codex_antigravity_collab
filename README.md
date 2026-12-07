@@ -5,7 +5,7 @@
 </p>
 
 > **Co [27]: Your independent second-opinion reasoning partner in Google Antigravity.**  
-> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **OpenAI Codex (GPT)** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a full-page **Left Sidebar** & **Side Pane** interactive **Co** console (`v1.6.0`).
+> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **OpenAI Codex (GPT)** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a minimalist **Left Sidebar** & **Side Pane** Session Timeline Reader (`v1.7.0`).
 
 ---
 
@@ -14,9 +14,9 @@
 1. **Built for Modern Codex CLI (`>= 0.154.0`)**: OpenAI removed the legacy `codex mcp-server` subcommand in `0.154.0`. This plugin provides a pure Python 3.9+ standard-library MCP stdio server wrapping `codex exec`, `codex exec resume`, and `codex exec review` with **zero third-party Python dependencies and zero build steps**.
 2. **Sync-First Execution + Monotonic Async Auto-Handoff**: Deep `max` / `ultra` reasoning turns routinely run 3–15 minutes. Standard synchronous MCP wrappers hit client timeouts (`180s`) and lose work. This bridge budgets wait time via a monotonic clock (default `110s`, hard cap `150s`): fast tasks return the complete answer + `thread_id` in one call, while heavy tasks seamlessly continue in the background and return `status: "running"` + `job_id` + live event summaries for `codex_wait` collection.
 3. **Cross-Machine Portable**: Automatically discovers `codex` across macOS (Apple Silicon / Intel Homebrew) and Linux (`npm-global`, `nvm`, `fnm`, `volta`, `~/.local/bin`, `~/.cargo/bin`), prepending the resolved sibling `node` directory to child `PATH` with zero hardcoded personal paths.
-4. **Full-Page Left Sidebar & Side Pane Console (`Co` MCP App)**:
+4. **Session Timeline Reader (`Co` Left Sidebar & Side Pane MCP App)**:
    - Appears directly under **Plugins -> `Co`** in the Antigravity **Left Sidebar** (`global` entrypoint) and in the conversation **Side Pane** (`aux_pane` entrypoint), adhering to the open `io.modelcontextprotocol/ui` specification;
-   - Live job telemetry & one-click cancellation, 100-run receipt & Markdown report explorer (`[PROVEN]` / `[STATIC]` tag highlighting), tracked thread turn-count monitor (`<= 4` turn hygiene), instant `max` / `ultra` default effort switcher, background read-only task launcher, and one-click `Attach to Prompt` / `Verify in Chat` actions inside conversations.
+   - Automatically groups multi-turn `codex_run` + `codex_reply` chains (`Turn 1 -> Turn 2 -> Turn 3`) into continuous conversation timelines with clean human-extracted titles (zero raw UUIDs or boilerplate headers), GFM Markdown rendering (`marked`) with clickable local file chips and `PROVEN` / `STATIC` pills, collapsible prompt & tool-check disclosures, instant `max` / `ultra` toggle, and `+ New` background session launcher.
 5. **Production-Hardened State & Security**:
    - Strict `0700` directory / `0600` file permissions and confined `job_id` path resolution under `~/.gemini/codex-collab-jobs/`;
    - Cross-process `fcntl.flock` locking with a monotonic state machine (`starting` -> `running` -> terminal) and read-only status snapshots;
@@ -167,7 +167,7 @@ Following the **`Builder != Referee`** principle (cross-model-family independent
 
 ```text
 codex-collab/
-├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v1.6.0)
+├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v1.7.0)
 ├── mcp_config.json                             # MCP server & live model/effort defaults
 ├── assets/
 │   └── logo.svg                                # Periodic Table [27 Co] vector icon (light & dark themes)

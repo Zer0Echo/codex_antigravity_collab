@@ -12,7 +12,7 @@ description: >-
 
 # Codex Collaboration SOP (Gemini Orchestrator -> GPT Specialist)
 
-This plugin (**Co [27] — Codex Collab**) connects Antigravity (Gemini) to the local OpenAI Codex CLI (`codex`) through a zero-dependency **Hardened Hybrid Sync/Async MCP Bridge** (`codex_collab`, `v1.6.0`) with an interactive **Co** console in the Left Sidebar and Side Pane.
+This plugin (**Co [27] — Codex Collab**) connects Antigravity (Gemini) to the local OpenAI Codex CLI (`codex`) through a zero-dependency **Hardened Hybrid Sync/Async MCP Bridge** (`codex_collab`, `v1.7.0`) with an interactive **Co** Session Timeline console in the Left Sidebar and Side Pane.
 
 ## 1. Available MCP Tools
 

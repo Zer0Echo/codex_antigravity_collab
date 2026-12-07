@@ -4,39 +4,38 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import { Marked } from "marked";
 
-const APP_VERSION = "1.6.0";
-const EFFORT_LEVELS = ["max", "ultra", "xhigh", "high", "medium", "low"];
+const APP_VERSION = "1.7.0";
+const EFFORT_CHOICES = ["max", "ultra", "xhigh", "high", "medium", "low"];
 
 const state = {
   connected: false,
   hostCaps: {},
   engine: {
-    codex_version: "...",
-    codex_bin: "",
+    codex_version: "",
     default_model: "gpt-6.2-astra",
     default_effort: "max",
-    max_jobs: 100,
-    max_concurrent: 8,
-    state_dir: "",
   },
-  inventory: null,
-  jobs: [],
-  threads: [],
-  selectedJobId: null,
+  inventory: {
+    total_sessions: 0,
+    total_retained_jobs: 0,
+    active_count: 0,
+  },
+  sessions: [],
+  selectedSessionId: null,
   selectionEpoch: 0,
-  detailCache: {},
-  detailLoadingId: null,
-  leftTab: "runs", // "runs" | "threads"
-  detailTab: "output", // "output" | "prompt" | "activity" | "receipt"
-  filterStatus: "all", // "all" | "active" | "completed" | "review" | "failed"
+  sessionCache: {}, // session_id -> { turns: [...], is_preview, ... }
+  loadingSessionId: null,
+  filterMode: "all", // "all" | "active" | "threads" | "reviews"
   searchQuery: "",
-  autoRefresh: true,
+  expandedPrompts: {}, // job_id -> true
+  expandedSteps: {}, // job_id -> true
+  showTechInfo: false,
   refreshInFlight: false,
-  mobileInspectorOpen: false,
+  mobileDetailOpen: false,
   launchModalOpen: false,
   modelModalOpen: false,
-  lastUpdatedTs: null,
 };
 
 const app = new App({ name: "Co", version: APP_VERSION }, {});
@@ -51,207 +50,187 @@ function escapeHtml(raw) {
     .replace(/'/g, "&#39;");
 }
 
-function formatDuration(sec) {
-  const n = Number(sec || 0);
-  if (!Number.isFinite(n) || n < 0) return "0s";
-  if (n < 60) return `${n.toFixed(n < 10 ? 1 : 0)}s`;
-  const mins = Math.floor(n / 60);
-  const rem = Math.round(n % 60);
-  if (mins < 60) return `${mins}m ${rem}s`;
-  const hrs = Math.floor(mins / 60);
-  return `${hrs}h ${mins % 60}m`;
-}
-
-function formatRelativeTime(epochSec) {
-  if (!epochSec) return "";
-  const diff = Math.max(0, Date.now() / 1000 - Number(epochSec));
-  if (diff < 10) return "just now";
-  if (diff < 60) return `${Math.floor(diff)}s ago`;
-  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
-  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
-  const d = new Date(Number(epochSec) * 1000);
-  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-}
-
-function basename(pathStr) {
-  if (!pathStr) return "~";
-  const cleaned = String(pathStr).replace(/\/+$/, "");
-  const parts = cleaned.split("/");
-  return parts[parts.length - 1] || cleaned;
-}
-
 function isActiveStatus(st) {
   return st === "starting" || st === "running";
 }
 
-function renderInlineMarkdown(escapedLine) {
-  let out = escapedLine;
-  // Proven-by-Run semantic badges
-  out = out.replace(
-    /\[PROVEN\]/g,
-    '<span class="tag-proven">[PROVEN]</span>'
-  );
-  out = out.replace(
-    /\[STATIC\]/g,
-    '<span class="tag-static">[STATIC]</span>'
-  );
-  // Inline code
-  out = out.replace(/`([^`]+)`/g, '<code class="md-inline-code">$1</code>');
-  // Bold & italic
-  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  out = out.replace(/(^|\s)\*([^*]+)\*(?=\s|$|[.,;:!?])/g, "$1<em>$2</em>");
-  return out;
+function formatDuration(sec) {
+  const n = Number(sec || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0s";
+  if (n < 60) return `${Math.round(n)}s`;
+  const mins = Math.floor(n / 60);
+  const rem = Math.round(n % 60);
+  if (mins < 60) return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m`;
 }
 
-function renderSafeMarkdown(rawText) {
-  if (!rawText) return '<div class="empty-note">No output recorded yet.</div>';
-  const normalized = String(rawText).replace(/\r\n/g, "\n");
-  const lines = normalized.split("\n");
-  const html = [];
-  let inCode = false;
-  let codeLang = "";
-  let codeLines = [];
-  let inList = false;
-  let inTable = false;
-  let tableRows = [];
+function formatRelativeShort(epochSec) {
+  if (!epochSec) return "";
+  const diff = Math.max(0, Date.now() / 1000 - Number(epochSec));
+  if (diff < 45) return "now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  const d = new Date(Number(epochSec) * 1000);
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
 
-  const flushList = () => {
-    if (inList) {
-      html.push("</ul>");
-      inList = false;
-    }
-  };
+function formatTimestamp(epochSec) {
+  if (!epochSec) return "";
+  const d = new Date(Number(epochSec) * 1000);
+  return d.toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
 
-  const flushTable = () => {
-    if (!inTable) return;
-    inTable = false;
-    if (tableRows.length === 0) return;
-    html.push('<div class="md-table-wrap"><table class="md-table">');
-    tableRows.forEach((row, idx) => {
-      const cells = row
-        .replace(/^\||\|$/g, "")
-        .split("|")
-        .map((c) => c.trim());
-      if (idx === 1 && cells.every((c) => /^:?-+:?$/.test(c))) {
-        return;
-      }
-      const tag = idx === 0 ? "th" : "td";
-      html.push(
-        "<tr>" +
-          cells
-            .map((c) => `<${tag}>${renderInlineMarkdown(escapeHtml(c))}</${tag}>`)
-            .join("") +
-          "</tr>"
-      );
-    });
-    html.push("</table></div>");
-    tableRows = [];
-  };
+function formatTokens(n) {
+  const v = Number(n || 0);
+  if (!Number.isFinite(v) || v <= 0) return "0";
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(v);
+}
 
-  for (let i = 0; i < lines.length; i++) {
-    const rawLine = lines[i];
-    if (rawLine.startsWith("```")) {
-      flushList();
-      flushTable();
-      if (!inCode) {
-        inCode = true;
-        codeLang = rawLine.slice(3).trim();
-        codeLines = [];
-      } else {
-        const escapedCode = escapeHtml(codeLines.join("\n"));
-        const langBadge = codeLang
-          ? `<span class="code-lang">${escapeHtml(codeLang)}</span>`
-          : '<span class="code-lang">code</span>';
-        html.push(
-          `<div class="md-code-block"><div class="md-code-bar">${langBadge}<button class="btn-ghost btn-xs js-copy-code" type="button">Copy</button></div><pre><code>${escapedCode}</code></pre></div>`
-        );
-        inCode = false;
-        codeLang = "";
-        codeLines = [];
-      }
-      continue;
-    }
+function summarizeUsage(usage) {
+  if (!usage || typeof usage !== "object") return "";
+  const out = Number(usage.output_tokens || 0);
+  const reason = Number(usage.reasoning_output_tokens || 0);
+  const inp = Number(usage.input_tokens || 0);
+  const parts = [];
+  if (reason > 0) parts.push(`${formatTokens(reason)} reasoning`);
+  if (out > 0) parts.push(`${formatTokens(out)} output`);
+  if (inp > 0 && parts.length === 0) parts.push(`${formatTokens(inp)} input`);
+  return parts.join(" · ");
+}
 
-    if (inCode) {
-      codeLines.push(rawLine);
-      continue;
-    }
-
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.length > 2) {
-      flushList();
-      inTable = true;
-      tableRows.push(trimmed);
-      continue;
-    } else if (inTable) {
-      flushTable();
-    }
-
-    if (!trimmed) {
-      flushList();
-      continue;
-    }
-
-    if (/^---+$/.test(trimmed)) {
-      flushList();
-      html.push('<hr class="md-hr"/>');
-      continue;
-    }
-
-    const hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
-    if (hMatch) {
-      flushList();
-      const lvl = Math.min(4, hMatch[1].length + 1);
-      html.push(
-        `<h${lvl} class="md-h">${renderInlineMarkdown(escapeHtml(hMatch[2]))}</h${lvl}>`
-      );
-      continue;
-    }
-
-    const liMatch = rawLine.match(/^\s*(?:[-*+]|\d+\.)\s+(.*)$/);
-    if (liMatch) {
-      if (!inList) {
-        html.push('<ul class="md-list">');
-        inList = true;
-      }
-      html.push(`<li>${renderInlineMarkdown(escapeHtml(liMatch[1]))}</li>`);
-      continue;
-    } else {
-      flushList();
-    }
-
-    if (trimmed.startsWith(">")) {
-      const q = trimmed.replace(/^>\s?/, "");
-      html.push(
-        `<blockquote class="md-quote">${renderInlineMarkdown(escapeHtml(q))}</blockquote>`
-      );
-      continue;
-    }
-
-    html.push(`<p class="md-p">${renderInlineMarkdown(escapeHtml(rawLine))}</p>`);
+function shortenFileLabel(label, hrefPath) {
+  const cleanLabel = String(label || "").trim();
+  // If label is already short and doesn't start with /Users/ or file://, use its basename+line
+  if (cleanLabel && !cleanLabel.startsWith("/") && !cleanLabel.startsWith("file://")) {
+    const parts = cleanLabel.split("/");
+    return parts.length > 2 ? parts.slice(-2).join("/") : cleanLabel;
   }
+  const target = String(hrefPath || cleanLabel).replace(/^file:\/\//, "");
+  const segs = target.split("/").filter(Boolean);
+  return segs.slice(-2).join("/") || target;
+}
 
-  if (inCode) {
-    html.push(
-      `<div class="md-code-block"><pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre></div>`
-    );
+function splitFileAndLine(rawHref) {
+  const withoutScheme = String(rawHref || "").replace(/^file:\/\//, "");
+  // Handle /abs/path.py:123 or /abs/path.py#L123
+  const hashIdx = withoutScheme.indexOf("#");
+  const preHash = hashIdx >= 0 ? withoutScheme.slice(0, hashIdx) : withoutScheme;
+  const lineMatch = preHash.match(/^(.*\.[A-Za-z0-9_-]+):(\d+(?:-\d+)?)$/);
+  if (lineMatch) {
+    return { cleanPath: lineMatch[1], lineSuffix: `:${lineMatch[2]}` };
   }
-  flushList();
-  flushTable();
-  return html.join("");
+  const hashLine = hashIdx >= 0 ? withoutScheme.slice(hashIdx + 1) : "";
+  return {
+    cleanPath: preHash,
+    lineSuffix: hashLine ? `#${hashLine}` : "",
+  };
+}
+
+// Configure XSS-safe GFM Markdown parser
+const mdParser = new Marked({
+  gfm: true,
+  breaks: false,
+});
+
+mdParser.use({
+  renderer: {
+    // Escape raw HTML blocks & inline HTML so untrusted tags never create DOM elements
+    html(token) {
+      return escapeHtml(typeof token === "string" ? token : token.text || "");
+    },
+    text(token) {
+      if (token.tokens) {
+        return this.parser.parseInline(token.tokens);
+      }
+      const base = token.escaped
+        ? String(token.text || "")
+        : escapeHtml(token.text || "");
+      return base
+        .replace(/\[PROVEN\]/g, '<span class="pill-proven">PROVEN</span>')
+        .replace(/\[STATIC\]/g, '<span class="pill-static">STATIC</span>');
+    },
+    code(token) {
+      const lang = escapeHtml((token.lang || "").trim() || "code");
+      const escaped = escapeHtml(token.text || "");
+      return `<div class="code-card"><div class="code-head"><span>${lang}</span><button type="button" class="link-btn js-copy-code">Copy</button></div><pre><code>${escaped}</code></pre></div>`;
+    },
+    codespan(token) {
+      return `<code class="inline-code">${escapeHtml(token.text || "")}</code>`;
+    },
+    link(token) {
+      const href = String(token.href || "").trim();
+      const rawText = this.parser.parseInline(token.tokens || []);
+
+      // Local filesystem link -> render sleek clickable File Chip
+      if (href.startsWith("/") || href.startsWith("file://")) {
+        const { cleanPath, lineSuffix } = splitFileAndLine(href);
+        const shortLabel = shortenFileLabel(token.text || "", cleanPath + lineSuffix);
+        return `<button type="button" class="file-chip" data-open-file="${escapeHtml(
+          cleanPath
+        )}" title="${escapeHtml(cleanPath + lineSuffix)}">${escapeHtml(shortLabel)}</button>`;
+      }
+
+      // Safe external HTTP(S) link
+      if (/^https?:\/\//i.test(href)) {
+        return `<a href="${escapeHtml(
+          href
+        )}" class="ext-link" data-ext-url="${escapeHtml(
+          href
+        )}" rel="noopener noreferrer">${rawText || escapeHtml(href)}</a>`;
+      }
+
+      // Any other scheme (javascript:, data:, etc.) -> render inert text
+      return `<span>${rawText || escapeHtml(token.text || "")}</span>`;
+    },
+    image(token) {
+      return `<span class="inline-code">[Image: ${escapeHtml(token.text || "attachment")}]</span>`;
+    },
+  },
+});
+
+function renderMarkdown(mdText) {
+  if (!mdText || !String(mdText).trim()) {
+    return '<p class="muted-italic">No content recorded.</p>';
+  }
+  return mdParser.parse(String(mdText));
 }
 
 function showToast(msg, kind = "info") {
-  const box = document.getElementById("toast-box");
+  const box = document.getElementById("toast-layer");
   if (!box) return;
   const el = document.createElement("div");
   el.className = `toast toast-${kind}`;
   el.textContent = msg;
   box.appendChild(el);
   setTimeout(() => {
-    el.classList.add("toast-out");
-    setTimeout(() => el.remove(), 220);
-  }, 2600);
+    el.classList.add("toast-hide");
+    setTimeout(() => el.remove(), 200);
+  }, 2400);
+}
+
+async function copyText(text, label = "Copied") {
+  try {
+    await navigator.clipboard.writeText(text || "");
+    showToast(label, "ok");
+  } catch (_) {
+    const ta = document.createElement("textarea");
+    ta.value = text || "";
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    showToast(label, "ok");
+  }
 }
 
 function parseToolPayload(result) {
@@ -277,59 +256,61 @@ function ingestDashboardPayload(payload, opts = {}) {
   const fromToolResult = Boolean(opts.fromToolResult);
   const epochAtReq =
     typeof opts.epochAtReq === "number" ? opts.epochAtReq : state.selectionEpoch;
-  const userChangedSelectionMidFlight = epochAtReq !== state.selectionEpoch;
+  const userSwitchedMidFlight = epochAtReq !== state.selectionEpoch;
 
-  if (payload.engine) {
-    state.engine = { ...state.engine, ...payload.engine };
+  if (payload.engine) state.engine = { ...state.engine, ...payload.engine };
+  if (payload.inventory) state.inventory = { ...state.inventory, ...payload.inventory };
+  if (Array.isArray(payload.sessions)) {
+    state.sessions = payload.sessions;
   }
-  if (payload.inventory && typeof payload.inventory === "object") {
-    state.inventory = payload.inventory;
-  }
-  if (Array.isArray(payload.jobs)) {
-    state.jobs = payload.jobs;
-  }
-  if (Array.isArray(payload.threads)) {
-    state.threads = payload.threads;
-  }
-  state.lastUpdatedTs = Date.now();
 
-  if (!userChangedSelectionMidFlight) {
-    if (fromToolResult && payload.selected_job_id) {
-      state.selectedJobId = payload.selected_job_id;
-    } else if (!state.selectedJobId) {
-      state.selectedJobId =
-        payload.selected_job_id ||
-        (state.jobs.length > 0 ? state.jobs[0].job_id : null);
+  if (!userSwitchedMidFlight) {
+    if (fromToolResult && payload.selected_session_id) {
+      state.selectedSessionId = payload.selected_session_id;
+    } else if (!state.selectedSessionId) {
+      state.selectedSessionId =
+        payload.selected_session_id ||
+        (state.sessions.length > 0 ? state.sessions[0].session_id : null);
     }
   }
 
-  if (payload.selected_detail && payload.selected_detail.job_id) {
-    const djid = payload.selected_detail.job_id;
-    const existing = state.detailCache[djid];
-    // Never overwrite an already-loaded full terminal report with a 24k dashboard preview
-    if (
-      !existing ||
-      existing.is_preview ||
-      isActiveStatus(payload.selected_detail.status) ||
-      existing.status !== payload.selected_detail.status
-    ) {
-      state.detailCache[djid] = payload.selected_detail;
+  if (payload.selected_session && payload.selected_session.session_id) {
+    const sid = payload.selected_session.session_id;
+    const existing = state.sessionCache[sid];
+    const incomingActive = (payload.selected_session.turns || []).some((t) =>
+      isActiveStatus(t.status)
+    );
+    const turnCountChanged =
+      existing &&
+      (existing.turns || []).length !== (payload.selected_session.turns || []).length;
+    const statusChanged =
+      existing &&
+      (existing.turns || []).some(
+        (t, idx) => t.status !== payload.selected_session.turns?.[idx]?.status
+      );
+
+    if (!existing || existing.is_preview || incomingActive || turnCountChanged || statusChanged) {
+      state.sessionCache[sid] = payload.selected_session;
     }
   }
 
   renderApp();
 
-  if (state.selectedJobId) {
-    const selectedSummary = state.jobs.find((j) => j.job_id === state.selectedJobId);
-    const cached = state.detailCache[state.selectedJobId];
-    const needsFullLoad =
+  if (state.selectedSessionId) {
+    const summary = state.sessions.find((s) => s.session_id === state.selectedSessionId);
+    const cached = state.sessionCache[state.selectedSessionId];
+    const hasTruncatedPreview =
+      cached &&
+      cached.is_preview &&
+      (cached.turns || []).some((t) => t.output_truncated);
+    const needsFetch =
       !cached ||
-      (cached.is_preview && cached.output_truncated) ||
-      (selectedSummary &&
-        (isActiveStatus(selectedSummary.status) ||
-          cached.status !== selectedSummary.status));
-    if (needsFullLoad) {
-      fetchJobDetail(state.selectedJobId, false);
+      hasTruncatedPreview ||
+      (summary &&
+        (isActiveStatus(summary.status) ||
+          (cached.turns || []).length !== summary.turn_count));
+    if (needsFetch) {
+      fetchSessionDetail(state.selectedSessionId, false);
     }
   }
 }
@@ -338,70 +319,74 @@ async function refreshDashboard(silent = true) {
   if (!state.connected || state.refreshInFlight) return;
   state.refreshInFlight = true;
   const epochAtReq = state.selectionEpoch;
-  if (!silent) renderHeaderOnly();
+  if (!silent) renderTopbar();
   try {
+    const args = { limit: 80 };
+    if (
+      state.selectedSessionId &&
+      state.sessions.some((s) => s.session_id === state.selectedSessionId)
+    ) {
+      args.session_id = state.selectedSessionId;
+    }
     const res = await app.callServerTool({
       name: "codex_console",
-      arguments: {
-        limit: 80,
-        ...(state.selectedJobId ? { job_id: state.selectedJobId } : {}),
-      },
+      arguments: args,
     });
     const data = parseToolPayload(res);
     if (res?.isError) {
-      if (!silent) showToast(data?.error || "Failed to refresh Co console", "err");
+      if (!silent) showToast(data?.error || "Refresh failed", "err");
     } else if (data) {
       ingestDashboardPayload(data, { fromToolResult: false, epochAtReq });
     }
   } catch (err) {
-    if (!silent) showToast(`Refresh error: ${err.message || err}`, "err");
+    if (!silent) showToast(`Refresh failed: ${err.message || err}`, "err");
   } finally {
     state.refreshInFlight = false;
-    if (!silent) renderHeaderOnly();
+    if (!silent) renderTopbar();
   }
 }
 
-async function fetchJobDetail(jobId, forceToast = false) {
-  if (!state.connected || !jobId || state.detailLoadingId === jobId) return;
-  state.detailLoadingId = jobId;
-  renderInspectorOnly();
+async function fetchSessionDetail(sessionId, showErr = false) {
+  if (!state.connected || !sessionId || state.loadingSessionId === sessionId) return;
+  state.loadingSessionId = sessionId;
+  renderReader();
   try {
     const res = await app.callServerTool({
-      name: "codex_job_detail",
-      arguments: { job_id: jobId, tail_lines: 80 },
+      name: "codex_session_detail",
+      arguments: { session_id: sessionId, tail_lines: 80 },
     });
     const data = parseToolPayload(res);
     if (res?.isError) {
-      if (forceToast) showToast(data?.error || "Could not load job receipt", "err");
-    } else if (data && data.job_id) {
-      state.detailCache[data.job_id] = data;
+      if (showErr) showToast(data?.error || "Failed to load session", "err");
+    } else if (data && data.session_id) {
+      state.sessionCache[data.session_id] = data;
     }
   } catch (err) {
-    if (forceToast) showToast(`Detail load failed: ${err.message || err}`, "err");
+    if (showErr) showToast(`Load error: ${err.message || err}`, "err");
   } finally {
-    if (state.detailLoadingId === jobId) state.detailLoadingId = null;
-    renderInspectorOnly();
+    if (state.loadingSessionId === sessionId) state.loadingSessionId = null;
+    renderReader();
   }
 }
 
 async function handleCancelJob(jobId) {
   if (!state.connected || !jobId) return;
   try {
-    showToast(`Stopping ${jobId}...`, "info");
+    showToast("Stopping task...", "info");
     const res = await app.callServerTool({
       name: "codex_cancel",
       arguments: { job_id: jobId },
     });
-    const data = parseToolPayload(res);
     if (res?.isError) {
-      showToast(data?.error || "Cancel failed", "err");
+      const d = parseToolPayload(res);
+      showToast(d?.error || "Could not stop task", "err");
     } else {
-      showToast(`Cancelled ${jobId}`, "ok");
-      delete state.detailCache[jobId];
+      showToast("Task stopped", "ok");
+      if (state.selectedSessionId) delete state.sessionCache[state.selectedSessionId];
       await refreshDashboard(true);
     }
   } catch (err) {
-    showToast(`Cancel error: ${err.message || err}`, "err");
+    showToast(`Stop error: ${err.message || err}`, "err");
   }
 }
 
@@ -414,19 +399,17 @@ async function handleSetDefaults(updates) {
     });
     const data = parseToolPayload(res);
     if (res?.isError) {
-      showToast(data?.error || "Failed to update defaults", "err");
+      showToast(data?.error || "Could not save setting", "err");
     } else {
-      if (data?.engine) {
-        state.engine = { ...state.engine, ...data.engine };
-      }
+      if (data?.engine) state.engine = { ...state.engine, ...data.engine };
       showToast(
-        `Defaults updated: ${state.engine.default_model} (${state.engine.default_effort})`,
+        `Default set to ${state.engine.default_model} · ${state.engine.default_effort}`,
         "ok"
       );
-      renderApp();
+      renderTopbar();
     }
   } catch (err) {
-    showToast(`Update failed: ${err.message || err}`, "err");
+    showToast(`Save error: ${err.message || err}`, "err");
   }
 }
 
@@ -445,9 +428,7 @@ async function handleLaunchTask(formValues) {
       if (formValues.scope === "base" && formValues.base_branch) {
         args.base_branch = formValues.base_branch;
       }
-      if (formValues.prompt) {
-        args.prompt = formValues.prompt;
-      }
+      if (formValues.prompt) args.prompt = formValues.prompt;
       res = await app.callServerTool({ name: "codex_review", arguments: args });
     } else {
       res = await app.callServerTool({
@@ -457,23 +438,25 @@ async function handleLaunchTask(formValues) {
           prompt: formValues.prompt,
           sandbox: "read-only",
           effort: formValues.effort,
-          ephemeral: Boolean(formValues.ephemeral),
+          ephemeral: false,
           wait_seconds: 0,
         },
       });
     }
     const data = parseToolPayload(res);
     if (res?.isError || data?.error) {
-      showToast(data?.error || "Failed to launch Co task", "err");
+      showToast(data?.error || "Launch failed", "err");
       return;
     }
     state.launchModalOpen = false;
     renderModals();
     if (data?.job_id) {
       state.selectionEpoch += 1;
-      state.selectedJobId = data.job_id;
-      state.mobileInspectorOpen = true;
-      showToast(`Launched ${data.job_id}`, "ok");
+      state.selectedSessionId = data.thread_id
+        ? `thread:${data.thread_id}`
+        : `job:${data.job_id}`;
+      state.mobileDetailOpen = true;
+      showToast("Started in background", "ok");
     }
     await refreshDashboard(true);
   } catch (err) {
@@ -481,103 +464,85 @@ async function handleLaunchTask(formValues) {
   }
 }
 
-async function handleAttachToPrompt(detail) {
-  if (!detail || !state.hostCaps?.updateModelContext) return;
-  const reportText = detail.output || "(Still running or no output yet)";
-  const ctxMd = [
-    `### Co [27] Audit / Reasoning Receipt`,
-    `- **Job ID**: \`${detail.job_id}\``,
-    `- **Mode / Status**: \`${detail.mode}\` (\`${detail.status}\`)`,
-    `- **Model / Effort**: \`${detail.model || state.engine.default_model}\` (\`${detail.effort}\`)`,
-    detail.thread_id ? `- **Thread ID**: \`${detail.thread_id}\` (Turn ${detail.turn_index})` : "",
-    detail.cwd ? `- **Workspace**: \`${detail.cwd}\`` : "",
+function formatSessionAsMarkdown(sessionDetail) {
+  if (!sessionDetail || !Array.isArray(sessionDetail.turns)) return "";
+  const lines = [
+    `# ${sessionDetail.title || "Co Session"}`,
+    `Project: \`${sessionDetail.pretty_cwd || sessionDetail.project || "~"}\``,
     "",
-    reportText,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  ];
+  sessionDetail.turns.forEach((t, idx) => {
+    const label =
+      sessionDetail.turns.length > 1
+        ? `## Turn ${t.turn_index || idx + 1}`
+        : t.mode === "review"
+        ? "## Code Review"
+        : "## Analysis";
+    lines.push(label);
+    if (t.clean_brief) {
+      lines.push(`> ${t.clean_brief.split("\n").join("\n> ")}`, "");
+    }
+    if (t.output) {
+      lines.push(t.output, "");
+    }
+  });
+  return lines.join("\n");
+}
 
+async function handleAttachSession(sessionDetail) {
+  if (!sessionDetail || !state.hostCaps?.updateModelContext) return;
   try {
     await app.updateModelContext({
-      content: [{ type: "text", text: ctxMd }],
+      content: [{ type: "text", text: formatSessionAsMarkdown(sessionDetail) }],
     });
-    showToast("Attached Co report to your next chat prompt", "ok");
+    showToast("Attached to your next chat message", "ok");
   } catch (err) {
     showToast(`Attach failed: ${err.message || err}`, "err");
   }
 }
 
-async function handleSendToGemini(detail) {
-  if (!detail || !state.hostCaps?.message) return;
+async function handleVerifyInChat(sessionDetail) {
+  if (!sessionDetail || !state.hostCaps?.message) return;
   try {
-    if (state.hostCaps?.updateModelContext && detail.output) {
+    if (state.hostCaps?.updateModelContext) {
       await app.updateModelContext({
-        content: [
-          {
-            type: "text",
-            text: `Co Job ${detail.job_id} (${detail.mode}, ${detail.model}, effort=${detail.effort}):\n\n${detail.output}`,
-          },
-        ],
+        content: [{ type: "text", text: formatSessionAsMarkdown(sessionDetail) }],
       });
     }
+    const latest = sessionDetail.turns?.[sessionDetail.turns.length - 1];
     const res = await app.sendMessage({
       role: "user",
       content: [
         {
           type: "text",
-          text: `Verify the findings from Co job \`${detail.job_id}\` locally following the Proven-by-Run standard, drop any unverified speculation, and summarize actionable next steps.`,
+          text: `Verify the attached Co analysis (${sessionDetail.project || "session"}${
+            latest ? `, ${latest.job_id}` : ""
+          }) locally under Proven-by-Run and summarize confirmed findings.`,
         },
       ],
     });
-    if (res?.isError) {
-      showToast("Host declined message send", "err");
-    } else {
-      showToast("Sent verification request to Gemini", "ok");
-    }
+    if (res?.isError) showToast("Chat declined message", "err");
+    else showToast("Sent to chat", "ok");
   } catch (err) {
-    showToast(`Message error: ${err.message || err}`, "err");
+    showToast(`Chat error: ${err.message || err}`, "err");
   }
 }
 
-async function copyText(text, label = "Copied to clipboard") {
-  try {
-    await navigator.clipboard.writeText(text || "");
-    showToast(label, "ok");
-  } catch (_) {
-    const ta = document.createElement("textarea");
-    ta.value = text || "";
-    ta.style.position = "fixed";
-    ta.style.opacity = "0";
-    document.body.appendChild(ta);
-    ta.select();
-    document.execCommand("copy");
-    ta.remove();
-    showToast(label, "ok");
-  }
-}
-
-function getFilteredJobs() {
+function getFilteredSessions() {
   const q = state.searchQuery.trim().toLowerCase();
-  return state.jobs.filter((j) => {
-    if (state.filterStatus === "active" && !isActiveStatus(j.status)) return false;
-    if (state.filterStatus === "completed" && j.status !== "completed") return false;
-    if (state.filterStatus === "review" && j.mode !== "review") return false;
-    if (
-      state.filterStatus === "failed" &&
-      !["failed", "cancelled", "exited_unknown"].includes(j.status)
-    ) {
-      return false;
-    }
+  return state.sessions.filter((s) => {
+    if (state.filterMode === "active" && !isActiveStatus(s.status)) return false;
+    if (state.filterMode === "threads" && Number(s.turn_count || 1) < 2) return false;
+    if (state.filterMode === "reviews" && s.kind !== "review") return false;
     if (!q) return true;
     const hay = [
-      j.job_id,
-      j.mode,
-      j.status,
-      j.prompt_preview,
-      j.cwd,
-      j.model,
-      j.effort,
-      j.thread_id,
+      s.title,
+      s.latest_title,
+      s.project,
+      s.pretty_cwd,
+      s.model,
+      s.thread_id,
+      ...(s.job_ids || []),
     ]
       .filter(Boolean)
       .join(" ")
@@ -586,538 +551,502 @@ function getFilteredJobs() {
   });
 }
 
-function buildHeaderHtml() {
-  const activeCount = state.jobs.filter((j) => isActiveStatus(j.status)).length;
-  const statusPill =
-    activeCount > 0
-      ? `<span class="live-pill live-pill-active"><span class="pulse-dot"></span>${activeCount} active</span>`
-      : `<span class="live-pill"><span class="idle-dot"></span>Idle</span>`;
-
-  const effortOptions = EFFORT_LEVELS.map(
-    (ef) =>
-      `<button type="button" class="seg-btn ${
-        state.engine.default_effort === ef ? "seg-active" : ""
-      }" data-set-effort="${ef}" title="Set default reasoning effort to ${ef}">${ef}</button>`
-  ).join("");
+function buildTopbarHtml() {
+  const activeCount = Number(state.inventory?.active_count || 0);
+  const totalSessions = Number(
+    state.inventory?.total_sessions || state.sessions.length || 0
+  );
+  const curEffort = state.engine.default_effort || "max";
+  const primaryEfforts = ["max", "ultra"];
+  if (!primaryEfforts.includes(curEffort)) primaryEfforts.push(curEffort);
 
   return `
-    <div class="masthead-left">
-      <div class="co-tile" aria-hidden="true">
-        <span class="co-num">27</span>
-        <span class="co-sym">Co</span>
-        <span class="co-bar"></span>
+    <div class="top-left">
+      <div class="co-badge" aria-hidden="true">
+        <span class="co-badge-num">27</span>
+        <span class="co-badge-sym">Co</span>
       </div>
-      <div class="brand-copy">
-        <div class="brand-row">
-          <h1 class="brand-title">Co</h1>
-          ${statusPill}
-          <span class="cli-ver">${escapeHtml(state.engine.codex_version || "codex-cli")}</span>
-        </div>
-        <p class="brand-sub">Independent Reasoning &amp; Proven-by-Run Audit Console</p>
-      </div>
-    </div>
-
-    <div class="masthead-right">
-      <div class="control-group" title="Live default reasoning effort (persisted in ui_prefs.json)">
-        <span class="ctrl-label">Effort</span>
-        <div class="seg-row">${effortOptions}</div>
-      </div>
-
-      <button type="button" class="model-chip" id="btn-edit-model" title="Click to change default Codex model">
-        <span class="ctrl-label">Model</span>
-        <code>${escapeHtml(state.engine.default_model || "default")}</code>
-      </button>
-
-      <button type="button" class="btn-ghost ${state.autoRefresh ? "btn-toggled" : ""}" id="btn-toggle-auto" title="Toggle automatic live polling">
-        Auto
-      </button>
-
-      <button type="button" class="btn-ghost" id="btn-refresh" title="Refresh jobs &amp; threads">
-        ${state.refreshInFlight ? "Syncing..." : "Refresh"}
-      </button>
-
-      <button type="button" class="btn-primary" id="btn-open-launch">
-        + Dispatch Co
-      </button>
-    </div>
-  `;
-}
-
-function buildKpiHtml() {
-  const inv = state.inventory;
-  const activeCount =
-    inv && typeof inv.active_count === "number"
-      ? inv.active_count
-      : state.jobs.filter((j) => isActiveStatus(j.status)).length;
-  const totalRetained =
-    inv && typeof inv.total_retained_jobs === "number"
-      ? inv.total_retained_jobs
-      : state.jobs.length;
-  const completedCount =
-    inv && typeof inv.completed_count === "number"
-      ? inv.completed_count
-      : state.jobs.filter((j) => j.status === "completed").length;
-  const reviewCount =
-    inv && typeof inv.review_count === "number"
-      ? inv.review_count
-      : state.jobs.filter((j) => j.mode === "review").length;
-  const highTurnThreads = state.threads.filter((t) => Number(t.turn_index || 1) >= 4).length;
-
-  return `
-    <div class="kpi-card">
-      <div class="kpi-label">Active Processes</div>
-      <div class="kpi-val">${activeCount} <span class="kpi-muted">/ ${state.engine.max_concurrent || 8} slots</span></div>
-      <div class="kpi-foot">${activeCount > 0 ? "Streaming JSONL telemetry" : "Zero background CPU load"}</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Retained Receipts</div>
-      <div class="kpi-val">${totalRetained} <span class="kpi-muted">/ ${state.engine.max_jobs || 100} cap</span></div>
-      <div class="kpi-foot">${completedCount} completed · ${reviewCount} isolated reviews</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Tracked Threads</div>
-      <div class="kpi-val">${state.threads.length}</div>
-      <div class="kpi-foot">${
-        highTurnThreads > 0
-          ? `<span class="warn-txt">${highTurnThreads} at &gt;=4 turns (start fresh run)</span>`
-          : "All threads within &lt;=4 turn cap"
-      }</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-label">Guardrail Posture</div>
-      <div class="kpi-val kpi-val-sm">read-only · ${escapeHtml(state.engine.default_effort)}</div>
-      <div class="kpi-foot">Single-Writer Default · Builder != Referee</div>
-    </div>
-  `;
-}
-
-function buildLedgerHtml() {
-  const filtered = getFilteredJobs();
-  const filterButtons = [
-    ["all", "All"],
-    ["active", "Active"],
-    ["completed", "Completed"],
-    ["review", "Reviews"],
-    ["failed", "Failed/Stopped"],
-  ]
-    .map(
-      ([key, label]) =>
-        `<button type="button" class="chip ${
-          state.filterStatus === key ? "chip-active" : ""
-        }" data-filter="${key}">${label}</button>`
-    )
-    .join("");
-
-  let bodyHtml = "";
-  if (state.leftTab === "runs") {
-    if (filtered.length === 0) {
-      bodyHtml = `
-        <div class="empty-panel">
-          <div class="empty-title">No matching Co runs</div>
-          <div class="empty-desc">Dispatch a read-only code review or reasoning task via <strong>+ Dispatch Co</strong> or from your Gemini conversation.</div>
-        </div>
-      `;
-    } else {
-      bodyHtml = `<div class="run-list">${filtered
-        .map((j) => {
-          const selected = j.job_id === state.selectedJobId;
-          const active = isActiveStatus(j.status);
-          const modeLabel =
-            j.mode === "reply"
-              ? `REPLY #${j.turn_index || 2}`
-              : String(j.mode || "run").toUpperCase();
-          return `
-            <div class="run-item ${selected ? "run-selected" : ""}" data-select-job="${escapeHtml(
-            j.job_id
-          )}">
-              <div class="run-item-top">
-                <div class="run-badges">
-                  <span class="status-dot status-${escapeHtml(j.status || "unknown")}"></span>
-                  <span class="badge badge-mode">${escapeHtml(modeLabel)}</span>
-                  <span class="badge badge-effort">${escapeHtml(j.effort || "max")}</span>
-                  ${j.ephemeral ? '<span class="badge badge-muted">ephemeral</span>' : ""}
-                  ${j.worktree ? '<span class="badge badge-wt">worktree</span>' : ""}
-                </div>
-                <div class="run-time">
-                  <span>${formatDuration(j.elapsed_seconds)}</span>
-                  <span class="sep">·</span>
-                  <span>${formatRelativeTime(j.started_at)}</span>
-                </div>
-              </div>
-              <div class="run-preview">${escapeHtml(
-                j.prompt_preview || j.job_id
-              )}</div>
-              <div class="run-item-foot">
-                <span class="run-cwd" title="${escapeHtml(j.cwd || "")}">${escapeHtml(
-            basename(j.cwd)
-          )}</span>
-                <code class="run-jid">${escapeHtml(j.job_id)}</code>
-                ${
-                  active
-                    ? `<button type="button" class="btn-danger-xs" data-cancel-job="${escapeHtml(
-                        j.job_id
-                      )}">Stop</button>`
-                    : ""
-                }
-              </div>
-            </div>
-          `;
-        })
-        .join("")}</div>`;
-    }
-  } else {
-    if (state.threads.length === 0) {
-      bodyHtml = `
-        <div class="empty-panel">
-          <div class="empty-title">No persistent threads yet</div>
-          <div class="empty-desc">Non-ephemeral <code>codex_run</code> calls record their <code>thread_id</code> here for task-scoped follow-ups (&lt;= 4 turns).</div>
-        </div>
-      `;
-    } else {
-      bodyHtml = `<div class="run-list">${state.threads
-        .map((t) => {
-          const turns = Number(t.turn_index || 1);
-          const overCap = turns >= 4;
-          return `
-            <div class="thread-card">
-              <div class="run-item-top">
-                <div class="run-badges">
-                  <span class="badge ${overCap ? "badge-warn" : "badge-mode"}">Turn ${turns} / 4</span>
-                  <span class="badge badge-effort">${escapeHtml(t.effort || "max")}</span>
-                  ${t.active_job_id ? '<span class="badge badge-active">running</span>' : ""}
-                </div>
-                <span class="run-time">${formatRelativeTime(t.updated_at)}</span>
-              </div>
-              <div class="thread-id-row">
-                <code>${escapeHtml(t.thread_id)}</code>
-                <button type="button" class="btn-ghost btn-xs" data-copy-text="${escapeHtml(
-                  t.thread_id
-                )}">Copy ID</button>
-              </div>
-              <div class="run-item-foot">
-                <span class="run-cwd" title="${escapeHtml(t.origin_cwd || "")}">${escapeHtml(
-            basename(t.origin_cwd)
-          )}</span>
-                <span class="kpi-muted">${escapeHtml(t.model || state.engine.default_model)}</span>
-                ${
-                  t.last_job_id
-                    ? `<button type="button" class="btn-ghost btn-xs" data-jump-job="${escapeHtml(
-                        t.last_job_id
-                      )}">Inspect Last Run</button>`
-                    : ""
-                }
-              </div>
-            </div>
-          `;
-        })
-        .join("")}</div>`;
-    }
-  }
-
-  return `
-    <div class="panel-head">
-      <div class="tab-bar">
-        <button type="button" class="tab-btn ${
-          state.leftTab === "runs" ? "tab-active" : ""
-        }" data-left-tab="runs">Runs &amp; Audits <span class="tab-count">${
-    state.jobs.length
-  }</span></button>
-        <button type="button" class="tab-btn ${
-          state.leftTab === "threads" ? "tab-active" : ""
-        }" data-left-tab="threads">Threads <span class="tab-count">${
-    state.threads.length
-  }</span></button>
-      </div>
-    </div>
-    ${
-      state.leftTab === "runs"
-        ? `
-      <div class="filter-bar">
-        <input type="search" id="search-input" class="search-box" placeholder="Filter by prompt, repo, job_id, model..." value="${escapeHtml(
-          state.searchQuery
-        )}" />
-        <div class="chip-row">${filterButtons}</div>
-      </div>
-    `
-        : ""
-    }
-    <div class="ledger-scroll" id="ledger-scroll">${bodyHtml}</div>
-  `;
-}
-
-function buildInspectorHtml() {
-  if (!state.selectedJobId) {
-    return `
-      <div class="empty-panel empty-inspector">
-        <div class="co-tile co-tile-lg" aria-hidden="true">
-          <span class="co-num">27</span>
-          <span class="co-sym">Co</span>
-          <span class="co-bar"></span>
-        </div>
-        <div class="empty-title">Select or dispatch a Co run</div>
-        <div class="empty-desc">Inspect full Markdown derivations, theorem audits, Proven-by-Run review receipts, live JSONL events, and token telemetry.</div>
-      </div>
-    `;
-  }
-
-  const summary = state.jobs.find((j) => j.job_id === state.selectedJobId) || {
-    job_id: state.selectedJobId,
-  };
-  const detail = state.detailCache[state.selectedJobId] || summary;
-  const active = isActiveStatus(detail.status);
-  const loading = state.detailLoadingId === state.selectedJobId && !state.detailCache[state.selectedJobId];
-
-  const canAttach = Boolean(state.hostCaps?.updateModelContext);
-  const canMessage = Boolean(state.hostCaps?.message);
-
-  let tabContent = "";
-  if (loading) {
-    tabContent = `<div class="empty-panel"><div class="empty-desc">Loading receipt ${escapeHtml(
-      state.selectedJobId
-    )}...</div></div>`;
-  } else if (state.detailTab === "output") {
-    if (active && !detail.output) {
-      const recent = Array.isArray(detail.recent_activity) ? detail.recent_activity : [];
-      tabContent = `
-        <div class="running-banner">
-          <span class="pulse-dot"></span>
-          <div>
-            <strong>Co is actively reasoning (${escapeHtml(
-              detail.model || state.engine.default_model
-            )} · ${escapeHtml(detail.effort || "max")})</strong>
-            <div class="running-sub">${detail.event_count || 0} stream events · elapsed ${formatDuration(
-        detail.elapsed_seconds
-      )}</div>
-          </div>
-        </div>
-        <div class="stream-box">
-          <div class="stream-title">Live Reasoning &amp; Tool Stream</div>
-          <pre class="mono-pre">${escapeHtml(
-            recent.length ? recent.join("\n") : "Waiting for initial stream event..."
-          )}</pre>
-        </div>
-      `;
-    } else {
-      tabContent = `
-        ${
-          detail.error_message
-            ? `<div class="err-banner"><strong>Error:</strong> ${escapeHtml(
-                detail.error_message
-              )}</div>`
-            : ""
-        }
-        ${
-          detail.session_notice
-            ? `<div class="notice-banner">${escapeHtml(detail.session_notice)}</div>`
-            : ""
-        }
-        <div class="markdown-body">${renderSafeMarkdown(
-          detail.output || detail.stderr_tail || ""
-        )}</div>
-      `;
-    }
-  } else if (state.detailTab === "prompt") {
-    tabContent = `
-      <div class="subbar">
-        <span class="kpi-muted">Exact Context Brief delivered to Codex</span>
-        <button type="button" class="btn-ghost btn-xs" id="btn-copy-prompt">Copy Prompt</button>
-      </div>
-      <pre class="mono-pre">${escapeHtml(
-        detail.prompt || "(No prompt text recorded for native diff scope)"
-      )}</pre>
-    `;
-  } else if (state.detailTab === "activity") {
-    const recent = Array.isArray(detail.recent_activity) ? detail.recent_activity : [];
-    tabContent = `
-      <div class="subbar">
-        <span class="kpi-muted">${detail.event_count || 0} JSONL events parsed</span>
-        <button type="button" class="btn-ghost btn-xs" id="btn-refresh-detail">Reload Stream</button>
-      </div>
-      <pre class="mono-pre">${escapeHtml(
-        recent.length ? recent.join("\n") : "(No events recorded)"
-      )}</pre>
+      <span class="top-brand">Co</span>
       ${
-        detail.stderr_tail
-          ? `<div class="stream-title" style="margin-top:14px;">stderr.log (tail)</div><pre class="mono-pre">${escapeHtml(
-              detail.stderr_tail
-            )}</pre>`
-          : ""
+        activeCount > 0
+          ? `<span class="status-chip status-chip-live"><span class="live-dot"></span>${activeCount} running</span>`
+          : `<span class="top-meta">${totalSessions} sessions</span>`
       }
-    `;
-  } else if (state.detailTab === "receipt") {
-    const usage = detail.usage || {};
-    const gitCtx = detail.git_context || {};
-    const artifacts = detail.artifacts || {};
-    const rows = [
-      ["Job ID", detail.job_id],
-      ["Mode / Turn", `${detail.mode || "run"} (turn ${detail.turn_index || 1})`],
-      ["Status / Exit Code", `${detail.status} (exit=${detail.exit_code ?? "n/a"})`],
-      ["Model", detail.model || state.engine.default_model],
-      ["Reasoning Effort", detail.effort || "max"],
-      ["Sandbox", `${detail.sandbox || "read-only"}${detail.worktree ? " + worktree" : ""}`],
-      ["Ephemeral", String(Boolean(detail.ephemeral))],
-      ["Thread ID", detail.thread_id || "(none / ephemeral)"],
-      ["Workspace (cwd)", detail.cwd || ""],
-      ["Worktree Path", detail.worktree_path || ""],
-      ["Git Repo / HEAD", gitCtx.repo_root ? `${gitCtx.repo_root} @ ${(gitCtx.head || "").slice(0, 10)}` : ""],
-      ["Elapsed", formatDuration(detail.elapsed_seconds)],
-      [
-        "Token Usage",
-        Object.keys(usage).length ? JSON.stringify(usage) : "(reported on completion)",
-      ],
-      ["Receipt Directory", artifacts.job_dir || ""],
-      ["Output Markdown", artifacts.last_message || ""],
-    ].filter(([, v]) => v !== "");
+    </div>
 
-    tabContent = `
-      <div class="kv-table">
-        ${rows
+    <div class="top-right">
+      <div class="effort-pill" title="Default reasoning depth">
+        ${primaryEfforts
           .map(
-            ([k, v]) => `
-            <div class="kv-row">
-              <div class="kv-key">${escapeHtml(k)}</div>
-              <div class="kv-val"><code>${escapeHtml(v)}</code></div>
-            </div>`
+            (ef) =>
+              `<button type="button" class="effort-opt ${
+                curEffort === ef ? "effort-active" : ""
+              }" data-set-effort="${escapeHtml(ef)}">${escapeHtml(ef)}</button>`
           )
           .join("")}
       </div>
-      ${
-        artifacts.last_message
-          ? `<div style="margin-top:12px;">
-               <button type="button" class="btn-ghost btn-xs" data-open-file="${escapeHtml(
-                 artifacts.last_message
-               )}">Open Output File in Side Pane</button>
-             </div>`
-          : ""
-      }
+
+      <button type="button" class="quiet-pill" id="btn-edit-model" title="Change default model">
+        ${escapeHtml(state.engine.default_model || "gpt-6.2-astra")}
+      </button>
+
+      <button type="button" class="icon-btn" id="btn-refresh" title="Refresh">
+        ${state.refreshInFlight ? "···" : "↻"}
+      </button>
+
+      <button type="button" class="primary-btn" id="btn-open-launch">
+        + New
+      </button>
+    </div>
+  `;
+}
+
+function buildSidebarHtml() {
+  const filtered = getFilteredSessions();
+  const activeCount = state.sessions.filter((s) => isActiveStatus(s.status)).length;
+  const filters = [
+    ["all", "All"],
+    ...(activeCount > 0 ? [["active", `Running (${activeCount})`]] : []),
+    ["threads", "Multi-turn"],
+    ["reviews", "Reviews"],
+  ];
+
+  const listHtml =
+    filtered.length === 0
+      ? `
+        <div class="sidebar-empty">
+          <p>No sessions match.</p>
+        </div>
+      `
+      : filtered
+          .map((s) => {
+            const selected = s.session_id === state.selectedSessionId;
+            const running = isActiveStatus(s.status);
+            const failed = ["failed", "exited_unknown"].includes(s.status);
+            const turns = Number(s.turn_count || 1);
+
+            let kindTag = "";
+            if (running) {
+              kindTag = `<span class="mini-tag mini-tag-live"><span class="live-dot"></span>Running</span>`;
+            } else if (failed) {
+              kindTag = `<span class="mini-tag mini-tag-err">Failed</span>`;
+            } else if (turns > 1) {
+              kindTag = `<span class="mini-tag mini-tag-turns">${turns} turns</span>`;
+            } else if (s.kind === "review") {
+              kindTag = `<span class="mini-tag">Review</span>`;
+            }
+
+            return `
+              <div class="session-item ${selected ? "session-active" : ""}" data-select-session="${escapeHtml(
+              s.session_id
+            )}">
+                <div class="session-meta">
+                  <div class="session-tags">
+                    <span class="proj-label">${escapeHtml(s.project || "Workspace")}</span>
+                    ${kindTag}
+                  </div>
+                  <span class="session-age">${formatRelativeShort(s.updated_at)}</span>
+                </div>
+                <div class="session-title">${escapeHtml(s.title)}</div>
+                ${
+                  s.latest_title && turns > 1
+                    ? `<div class="session-sub">&↳ ${escapeHtml(s.latest_title)}</div>`.replace(
+                        "&↳",
+                        "↳"
+                      )
+                    : ""
+                }
+              </div>
+            `;
+          })
+          .join("");
+
+  return `
+    <div class="sidebar-controls">
+      <input
+        type="search"
+        id="search-input"
+        class="search-input"
+        placeholder="Search sessions or projects..."
+        value="${escapeHtml(state.searchQuery)}"
+      />
+      <div class="filter-tabs">
+        ${filters
+          .map(
+            ([k, label]) =>
+              `<button type="button" class="filter-tab ${
+                state.filterMode === k ? "filter-tab-active" : ""
+              }" data-filter="${k}">${escapeHtml(label)}</button>`
+          )
+          .join("")}
+      </div>
+    </div>
+    <div class="session-list" id="session-list">${listHtml}</div>
+  `;
+}
+
+function buildTurnHtml(turn, idx, totalTurns) {
+  const jid = turn.job_id;
+  const active = isActiveStatus(turn.status);
+  const promptExpanded = Boolean(state.expandedPrompts[jid]);
+  const stepsExpanded = Boolean(state.expandedSteps[jid]) || active;
+  const cleanBrief = String(turn.clean_brief || turn.prompt || "").trim();
+  const isLongBrief = cleanBrief.length > 360 || cleanBrief.split("\n").length > 6;
+  const steps = Array.isArray(turn.clean_steps) ? turn.clean_steps : [];
+  const usageText = summarizeUsage(turn.usage);
+
+  const turnHeading =
+    totalTurns > 1
+      ? `Turn ${turn.turn_index || idx + 1}${idx > 0 ? " · Follow-up" : ""}`
+      : turn.mode === "review"
+      ? "Code Review"
+      : "Prompt";
+
+  // Build steps disclosure line
+  let stepsSection = "";
+  if (active) {
+    const tailSteps = steps.slice(-6);
+    stepsSection = `
+      <div class="live-box">
+        <div class="live-box-head">
+          <div class="live-box-title">
+            <span class="live-dot"></span>
+            <span>Thinking (${escapeHtml(turn.effort || "max")}) · ${formatDuration(
+      turn.elapsed_seconds
+    )}</span>
+          </div>
+          <button type="button" class="stop-btn" data-cancel-job="${escapeHtml(jid)}">Stop</button>
+        </div>
+        ${
+          tailSteps.length > 0
+            ? `<div class="step-list">${tailSteps
+                .map(
+                  (st) => `
+                  <div class="step-row">
+                    <span class="step-icon">${
+                      st.status === "running" ? "⋯" : st.status === "err" ? "!" : "✓"
+                    }</span>
+                    <code class="step-text">${escapeHtml(st.text)}</code>
+                  </div>`
+                )
+                .join("")}</div>`
+            : `<div class="step-placeholder">Starting reasoning session...</div>`
+        }
+      </div>
+    `;
+  } else if (steps.length > 0 || usageText || turn.elapsed_seconds) {
+    const summaryBits = [];
+    if (steps.length > 0) {
+      summaryBits.push(`${steps.length} ${steps.length === 1 ? "check" : "checks"}`);
+    }
+    if (turn.elapsed_seconds) summaryBits.push(formatDuration(turn.elapsed_seconds));
+    if (usageText) summaryBits.push(usageText);
+
+    stepsSection = `
+      <div class="trace-block">
+        <button type="button" class="trace-toggle" data-toggle-steps="${escapeHtml(jid)}">
+          <span class="trace-arrow">${stepsExpanded ? "▾" : "▸"}</span>
+          <span>${escapeHtml(summaryBits.join(" · "))}</span>
+        </button>
+        ${
+          stepsExpanded
+            ? `<div class="trace-drawer">
+                ${
+                  steps.length > 0
+                    ? `<div class="step-list">${steps
+                        .map(
+                          (st) => `
+                          <div class="step-row step-kind-${escapeHtml(st.kind)}">
+                            <span class="step-icon">${
+                              st.kind === "note"
+                                ? "•"
+                                : st.kind === "search"
+                                ? "⌕"
+                                : st.status === "err"
+                                ? "!"
+                                : "✓"
+                            }</span>
+                            <span class="${
+                              st.kind === "cmd" ? "step-cmd" : "step-note"
+                            }">${escapeHtml(st.text)}</span>
+                          </div>`
+                        )
+                        .join("")}</div>`
+                    : ""
+                }
+                ${
+                  turn.artifacts?.last_message
+                    ? `<div class="trace-foot">
+                         <button type="button" class="link-btn" data-open-file="${escapeHtml(
+                           turn.artifacts.last_message
+                         )}">Open saved Markdown file</button>
+                       </div>`
+                    : ""
+                }
+               </div>`
+            : ""
+        }
+      </div>
     `;
   }
 
   return `
-    <div class="inspector-head">
-      <div class="inspector-title-row">
-        <button type="button" class="btn-ghost btn-xs mobile-back" id="btn-mobile-back">&larr; Runs</button>
-        <span class="status-dot status-${escapeHtml(detail.status || "unknown")}"></span>
-        <code class="inspector-jid">${escapeHtml(detail.job_id)}</code>
-        <span class="badge badge-mode">${escapeHtml(
-          String(detail.mode || "run").toUpperCase()
-        )}</span>
-        <span class="badge badge-effort">${escapeHtml(detail.effort || "max")}</span>
-        <span class="kpi-muted">${escapeHtml(
-          detail.model || state.engine.default_model
-        )}</span>
-      </div>
+    <article class="turn-section" id="turn-card-${idx + 1}">
+      ${
+        cleanBrief
+          ? `
+        <div class="question-card">
+          <div class="question-head">
+            <div class="question-meta">
+              <span class="turn-pill">${escapeHtml(turnHeading)}</span>
+              <span class="subtle-meta">${escapeHtml(turn.effort || "max")}</span>
+              ${
+                turn.started_at
+                  ? `<span class="subtle-meta">· ${escapeHtml(
+                      formatTimestamp(turn.started_at)
+                    )}</span>`
+                  : ""
+              }
+            </div>
+            <button type="button" class="link-btn" data-copy-prompt="${escapeHtml(
+              jid
+            )}">Copy prompt</button>
+          </div>
+          <div class="question-body ${
+            isLongBrief && !promptExpanded ? "question-clamped" : ""
+          }">
+            <div class="prose prose-compact">${renderMarkdown(cleanBrief)}</div>
+          </div>
+          ${
+            isLongBrief
+              ? `<button type="button" class="expand-btn" data-toggle-prompt="${escapeHtml(
+                  jid
+                )}">${promptExpanded ? "Show less" : "Show full prompt"}</button>`
+              : ""
+          }
+        </div>
+      `
+          : ""
+      }
 
-      <div class="inspector-actions">
-        ${
-          canAttach && detail.output
-            ? '<button type="button" class="btn-ghost btn-xs" id="btn-attach-ctx" title="Attach report as a context pill to your next chat message">Attach to Prompt</button>'
-            : ""
-        }
-        ${
-          canMessage && detail.output
-            ? '<button type="button" class="btn-ghost btn-xs" id="btn-verify-gemini" title="Ask Gemini in chat to verify findings locally">Verify in Chat</button>'
-            : ""
-        }
-        ${
-          detail.output
-            ? '<button type="button" class="btn-ghost btn-xs" id="btn-copy-output">Copy Report</button>'
-            : ""
-        }
-        ${
-          active
-            ? `<button type="button" class="btn-danger-sm" data-cancel-job="${escapeHtml(
-                detail.job_id
-              )}">Cancel Job</button>`
-            : ""
-        }
+      ${stepsSection}
+
+      ${
+        turn.error_message
+          ? `<div class="alert-err">${escapeHtml(turn.error_message)}</div>`
+          : ""
+      }
+
+      ${
+        turn.output
+          ? `
+        <div class="answer-block">
+          <div class="answer-toolbar">
+            <span class="answer-author">Co</span>
+            <button type="button" class="link-btn" data-copy-output="${escapeHtml(
+              jid
+            )}">Copy response</button>
+          </div>
+          <div class="prose">${renderMarkdown(turn.output)}</div>
+        </div>
+      `
+          : !active && turn.stderr_tail
+          ? `<pre class="err-pre">${escapeHtml(turn.stderr_tail)}</pre>`
+          : ""
+      }
+    </article>
+  `;
+}
+
+function buildReaderHtml() {
+  if (!state.selectedSessionId) {
+    return `
+      <div class="reader-empty">
+        <div class="co-badge co-badge-lg" aria-hidden="true">
+          <span class="co-badge-num">27</span>
+          <span class="co-badge-sym">Co</span>
+        </div>
+        <h2>Select a session</h2>
+        <p>Read multi-turn derivations, mathematical audits, and code reviews in one continuous timeline.</p>
+      </div>
+    `;
+  }
+
+  const summary =
+    state.sessions.find((s) => s.session_id === state.selectedSessionId) || {};
+  const detail = state.sessionCache[state.selectedSessionId];
+  const loading =
+    state.loadingSessionId === state.selectedSessionId && !detail;
+
+  if (loading || !detail) {
+    return `
+      <div class="reader-empty">
+        <p>Loading conversation...</p>
+      </div>
+    `;
+  }
+
+  const turns = Array.isArray(detail.turns) ? detail.turns : [];
+  const canAttach = Boolean(state.hostCaps?.updateModelContext);
+  const canMessage = Boolean(state.hostCaps?.message);
+  const totalElapsed =
+    summary.total_elapsed_seconds ||
+    turns.reduce((acc, t) => acc + Number(t.elapsed_seconds || 0), 0);
+
+  return `
+    <div class="reader-scroll" id="reader-scroll">
+      <div class="reader-column">
+        <header class="session-header">
+          <div class="session-header-top">
+            <div class="breadcrumb-row">
+              <button type="button" class="link-btn mobile-only" id="btn-mobile-back">&larr; Sessions</button>
+              <span class="crumb-proj" title="${escapeHtml(
+                detail.cwd || summary.cwd || ""
+              )}">${escapeHtml(detail.pretty_cwd || summary.pretty_cwd || "~")}</span>
+              <span class="subtle-meta">·</span>
+              <span class="subtle-meta">${escapeHtml(
+                summary.model || turns[turns.length - 1]?.model || state.engine.default_model
+              )}</span>
+              <span class="subtle-meta">·</span>
+              <span class="subtle-meta">${formatDuration(totalElapsed)}</span>
+            </div>
+
+            <div class="header-actions">
+              ${
+                canAttach
+                  ? '<button type="button" class="quiet-btn" id="btn-attach">Attach</button>'
+                  : ""
+              }
+              ${
+                canMessage
+                  ? '<button type="button" class="quiet-btn" id="btn-verify-chat">Verify in Chat</button>'
+                  : ""
+              }
+              <button type="button" class="quiet-btn" id="btn-copy-all">Copy All</button>
+              <button type="button" class="quiet-btn ${
+                state.showTechInfo ? "quiet-btn-on" : ""
+              }" id="btn-toggle-info" title="Show technical IDs">Info</button>
+            </div>
+          </div>
+
+          <h1 class="reader-title">${escapeHtml(
+            summary.title || detail.title || "Session"
+          )}</h1>
+
+          ${
+            state.showTechInfo
+              ? `
+            <div class="tech-drawer">
+              ${
+                detail.thread_id
+                  ? `<div><span>Thread ID:</span> <code>${escapeHtml(
+                      detail.thread_id
+                    )}</code> <button type="button" class="link-btn" data-copy-raw="${escapeHtml(
+                      detail.thread_id
+                    )}">Copy</button></div>`
+                  : ""
+              }
+              <div><span>Runs:</span> <code>${escapeHtml(
+                turns.map((t) => t.job_id).join(", ")
+              )}</code></div>
+              <div><span>CLI:</span> <code>${escapeHtml(
+                state.engine.codex_version || "codex"
+              )}</code></div>
+            </div>
+          `
+              : ""
+          }
+
+          ${
+            turns.length > 1
+              ? `
+            <nav class="turn-jump-bar" aria-label="Conversation turns">
+              ${turns
+                .map(
+                  (t, i) =>
+                    `<button type="button" class="jump-pill" data-jump-turn="${
+                      i + 1
+                    }">Turn ${t.turn_index || i + 1}</button>`
+                )
+                .join('<span class="jump-arrow">&rarr;</span>')}
+            </nav>
+          `
+              : ""
+          }
+        </header>
+
+        <div class="turns-stream">
+          ${turns.map((t, i) => buildTurnHtml(t, i, turns.length)).join("")}
+        </div>
       </div>
     </div>
-
-    <div class="tab-bar inspector-tabs">
-      <button type="button" class="tab-btn ${
-        state.detailTab === "output" ? "tab-active" : ""
-      }" data-detail-tab="output">Report / Output</button>
-      <button type="button" class="tab-btn ${
-        state.detailTab === "prompt" ? "tab-active" : ""
-      }" data-detail-tab="prompt">Prompt Brief</button>
-      <button type="button" class="tab-btn ${
-        state.detailTab === "activity" ? "tab-active" : ""
-      }" data-detail-tab="activity">Live Stream</button>
-      <button type="button" class="tab-btn ${
-        state.detailTab === "receipt" ? "tab-active" : ""
-      }" data-detail-tab="receipt">Receipt &amp; Tokens</button>
-    </div>
-
-    <div class="inspector-scroll" id="inspector-scroll">${tabContent}</div>
   `;
 }
 
 function buildModalsHtml() {
-  let modals = "";
+  let html = "";
   if (state.launchModalOpen) {
     const defaultCwd =
-      (state.jobs[0] && state.jobs[0].cwd) || "";
-    modals += `
-      <div class="modal-backdrop" id="modal-backdrop">
-        <form class="modal-card" id="form-launch">
-          <div class="modal-head">
-            <h3>Dispatch Asynchronous Co Task</h3>
-            <button type="button" class="btn-ghost btn-xs" id="btn-close-modal">Close</button>
+      (state.sessions[0] && state.sessions[0].cwd) || "";
+    html += `
+      <div class="modal-mask">
+        <form class="modal-dialog" id="form-launch">
+          <div class="modal-bar">
+            <h3>New Co Session</h3>
+            <button type="button" class="link-btn" id="btn-close-modal">Close</button>
           </div>
-          <div class="form-grid">
-            <label class="form-field">
-              <span>Task Mode (Single-Writer Read-Only)</span>
-              <select name="kind" id="launch-kind">
-                <option value="review">Adversarial Code Review (codex_review · ephemeral)</option>
-                <option value="run">Deep Reasoning / Falsification Audit (codex_run)</option>
-              </select>
-            </label>
-            <label class="form-field">
-              <span>Workspace Directory (Absolute Path)</span>
-              <input type="text" name="cwd" placeholder="/path/to/git/repo" value="${escapeHtml(
-                defaultCwd
-              )}" required />
-            </label>
-            <div class="form-row-2">
-              <label class="form-field">
-                <span>Reasoning Effort</span>
+          <div class="modal-body">
+            <div class="field-row">
+              <label class="field">
+                <span>Type</span>
+                <select name="kind" id="launch-kind">
+                  <option value="run">Reasoning / Audit Session</option>
+                  <option value="review">Git Diff Code Review</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>Effort</span>
                 <select name="effort">
-                  ${EFFORT_LEVELS.map(
+                  ${EFFORT_CHOICES.map(
                     (ef) =>
                       `<option value="${ef}" ${
                         ef === state.engine.default_effort ? "selected" : ""
-                      }>${ef}${
-                        ef === "max"
-                          ? " (single-thread depth)"
-                          : ef === "ultra"
-                          ? " (multi-task delegation)"
-                          : ""
-                      }</option>`
+                      }>${ef}</option>`
                   ).join("")}
                 </select>
               </label>
-              <label class="form-field" id="field-review-scope">
-                <span>Review Diff Scope</span>
+            </div>
+
+            <label class="field">
+              <span>Project Directory</span>
+              <input type="text" name="cwd" value="${escapeHtml(
+                defaultCwd
+              )}" placeholder="/path/to/project" required />
+            </label>
+
+            <div id="review-extra-fields" style="display:none;" class="field-row">
+              <label class="field">
+                <span>Diff Scope</span>
                 <select name="scope" id="launch-scope">
-                  <option value="uncommitted">Uncommitted Git Changes</option>
-                  <option value="base">Branch Diff vs main</option>
-                  <option value="custom">Custom Prompt Scope</option>
+                  <option value="uncommitted">Uncommitted changes</option>
+                  <option value="base">Branch diff vs base</option>
+                  <option value="custom">Custom prompt only</option>
                 </select>
               </label>
+              <label class="field" id="field-base-branch" style="display:none;">
+                <span>Base Branch</span>
+                <input type="text" name="base_branch" value="main" />
+              </label>
             </div>
-            <label class="form-field" id="field-base-branch" style="display:none;">
-              <span>Base Branch</span>
-              <input type="text" name="base_branch" value="main" />
-            </label>
-            <label class="form-field">
-              <span>Context Brief / Review Focus (Optional for uncommitted diff, required for Run)</span>
-              <textarea name="prompt" rows="5" placeholder="Distill the exact theorem, hypothesis, or Proven-by-Run focus for Co..."></textarea>
+
+            <label class="field">
+              <span>Question or Review Focus</span>
+              <textarea name="prompt" rows="5" placeholder="Describe the theorem, design trade-off, bug, or review focus..."></textarea>
             </label>
           </div>
           <div class="modal-foot">
-            <span class="kpi-muted">Launches in background (wait_seconds=0, sandbox=read-only)</span>
-            <button type="submit" class="btn-primary">Launch in Background</button>
+            <span class="subtle-meta">Runs read-only in background</span>
+            <button type="submit" class="primary-btn">Start</button>
           </div>
         </form>
       </div>
@@ -1125,40 +1054,44 @@ function buildModalsHtml() {
   }
 
   if (state.modelModalOpen) {
-    modals += `
-      <div class="modal-backdrop" id="modal-backdrop">
-        <form class="modal-card modal-sm" id="form-model">
-          <div class="modal-head">
-            <h3>Default Co Model</h3>
-            <button type="button" class="btn-ghost btn-xs" id="btn-close-modal">Close</button>
+    html += `
+      <div class="modal-mask">
+        <form class="modal-dialog modal-narrow" id="form-model">
+          <div class="modal-bar">
+            <h3>Default Model</h3>
+            <button type="button" class="link-btn" id="btn-close-modal">Close</button>
           </div>
-          <div class="form-grid">
-            <label class="form-field">
-              <span>Default Codex Model (persisted in ui_prefs.json; .env overrides if set)</span>
+          <div class="modal-body">
+            <label class="field">
+              <span>Model Name</span>
               <input type="text" name="default_model" value="${escapeHtml(
                 state.engine.default_model || ""
               )}" placeholder="gpt-6.2-astra" required />
             </label>
           </div>
           <div class="modal-foot">
-            <span class="kpi-muted">Applies to subsequent runs immediately</span>
-            <button type="submit" class="btn-primary">Save Model</button>
+            <span class="subtle-meta">Applies to new runs</span>
+            <button type="submit" class="primary-btn">Save</button>
           </div>
         </form>
       </div>
     `;
   }
-  return modals;
+  return html;
 }
 
-function renderHeaderOnly() {
-  const el = document.getElementById("masthead");
-  if (el) el.innerHTML = buildHeaderHtml();
+function renderTopbar() {
+  const el = document.getElementById("topbar");
+  if (el) el.innerHTML = buildTopbarHtml();
 }
 
-function renderInspectorOnly() {
-  const el = document.getElementById("inspector-pane");
-  if (el) el.innerHTML = buildInspectorHtml();
+function renderReader() {
+  const pane = document.getElementById("reader-pane");
+  if (!pane) return;
+  const prevScroll = document.getElementById("reader-scroll")?.scrollTop ?? 0;
+  pane.innerHTML = buildReaderHtml();
+  const nextScroll = document.getElementById("reader-scroll");
+  if (nextScroll) nextScroll.scrollTop = prevScroll;
 }
 
 function renderModals() {
@@ -1167,43 +1100,61 @@ function renderModals() {
 }
 
 function renderApp() {
-  const root = document.getElementById("app-shell");
-  if (!root) return;
+  const shell = document.getElementById("app-shell");
+  if (!shell) return;
 
-  // Preserve active search focus & cursor when background polling updates
   const activeEl = document.activeElement;
   const wasSearching = activeEl && activeEl.id === "search-input";
   const selStart = wasSearching ? activeEl.selectionStart : null;
   const selEnd = wasSearching ? activeEl.selectionEnd : null;
-  const ledgerScrollTop = document.getElementById("ledger-scroll")?.scrollTop ?? 0;
-  const inspectorScrollTop = document.getElementById("inspector-scroll")?.scrollTop ?? 0;
+  const listScroll = document.getElementById("session-list")?.scrollTop ?? 0;
+  const readScroll = document.getElementById("reader-scroll")?.scrollTop ?? 0;
 
-  root.className = `shell ${state.mobileInspectorOpen ? "mobile-detail-open" : ""}`;
-  document.getElementById("masthead").innerHTML = buildHeaderHtml();
-  document.getElementById("kpi-strip").innerHTML = buildKpiHtml();
-  document.getElementById("ledger-pane").innerHTML = buildLedgerHtml();
-  document.getElementById("inspector-pane").innerHTML = buildInspectorHtml();
-  // Never replace #modal-layer during background polling so open form drafts stay intact!
+  shell.className = `shell ${state.mobileDetailOpen ? "mobile-reading" : ""}`;
+  document.getElementById("topbar").innerHTML = buildTopbarHtml();
+  document.getElementById("sidebar-pane").innerHTML = buildSidebarHtml();
+  document.getElementById("reader-pane").innerHTML = buildReaderHtml();
+  // Leave #modal-layer untouched so background polling never disturbs typing
 
-  const newLedger = document.getElementById("ledger-scroll");
-  if (newLedger) newLedger.scrollTop = ledgerScrollTop;
-  const newInsp = document.getElementById("inspector-scroll");
-  if (newInsp) newInsp.scrollTop = inspectorScrollTop;
+  const newList = document.getElementById("session-list");
+  if (newList) newList.scrollTop = listScroll;
+  const newRead = document.getElementById("reader-scroll");
+  if (newRead) newRead.scrollTop = readScroll;
 
   if (wasSearching) {
-    const input = document.getElementById("search-input");
-    if (input) {
-      input.focus();
-      if (selStart !== null && selEnd !== null) {
-        input.setSelectionRange(selStart, selEnd);
-      }
+    const inp = document.getElementById("search-input");
+    if (inp) {
+      inp.focus();
+      if (selStart !== null && selEnd !== null) inp.setSelectionRange(selStart, selEnd);
     }
   }
 }
 
-function wireDelegatedEvents() {
+function findTurnByJobId(jobId) {
+  const cur = state.sessionCache[state.selectedSessionId];
+  if (!cur || !Array.isArray(cur.turns)) return null;
+  return cur.turns.find((t) => t.job_id === jobId) || null;
+}
+
+function wireEvents() {
   document.addEventListener("click", async (e) => {
-    const target = e.target.closest("button, [data-select-job]");
+    const extLink = e.target.closest("a[data-ext-url]");
+    if (extLink) {
+      e.preventDefault();
+      const url = extLink.dataset.extUrl;
+      try {
+        if (state.hostCaps?.openLinks) {
+          await app.openLink({ url });
+        } else {
+          await copyText(url, "Copied link");
+        }
+      } catch (_) {
+        await copyText(url, "Copied link");
+      }
+      return;
+    }
+
+    const target = e.target.closest("button, [data-select-session]");
     if (!target) return;
 
     if (target.dataset.cancelJob) {
@@ -1220,13 +1171,6 @@ function wireDelegatedEvents() {
     if (target.id === "btn-edit-model") {
       state.modelModalOpen = true;
       renderModals();
-      return;
-    }
-
-    if (target.id === "btn-toggle-auto") {
-      state.autoRefresh = !state.autoRefresh;
-      renderHeaderOnly();
-      showToast(`Auto-refresh ${state.autoRefresh ? "enabled" : "paused"}`, "info");
       return;
     }
 
@@ -1249,103 +1193,113 @@ function wireDelegatedEvents() {
     }
 
     if (target.id === "btn-mobile-back") {
-      state.mobileInspectorOpen = false;
+      state.mobileDetailOpen = false;
       renderApp();
-      return;
-    }
-
-    if (target.dataset.leftTab) {
-      state.leftTab = target.dataset.leftTab;
-      renderApp();
-      return;
-    }
-
-    if (target.dataset.detailTab) {
-      state.detailTab = target.dataset.detailTab;
-      renderInspectorOnly();
       return;
     }
 
     if (target.dataset.filter) {
-      state.filterStatus = target.dataset.filter;
+      state.filterMode = target.dataset.filter;
       renderApp();
       return;
     }
 
-    if (target.dataset.copyText) {
-      await copyText(target.dataset.copyText, "Copied Thread ID");
+    if (target.dataset.togglePrompt) {
+      const jid = target.dataset.togglePrompt;
+      state.expandedPrompts[jid] = !state.expandedPrompts[jid];
+      renderReader();
       return;
     }
 
-    if (target.dataset.jumpJob) {
-      state.leftTab = "runs";
-      state.selectionEpoch += 1;
-      state.selectedJobId = target.dataset.jumpJob;
-      state.mobileInspectorOpen = true;
-      renderApp();
-      await fetchJobDetail(state.selectedJobId, true);
+    if (target.dataset.toggleSteps) {
+      const jid = target.dataset.toggleSteps;
+      state.expandedSteps[jid] = !state.expandedSteps[jid];
+      renderReader();
       return;
     }
 
-    if (target.id === "btn-copy-output") {
-      const d = state.detailCache[state.selectedJobId];
-      if (d?.output) await copyText(d.output, "Copied Markdown report");
+    if (target.id === "btn-toggle-info") {
+      state.showTechInfo = !state.showTechInfo;
+      renderReader();
       return;
     }
 
-    if (target.id === "btn-copy-prompt") {
-      const d = state.detailCache[state.selectedJobId];
-      if (d?.prompt) await copyText(d.prompt, "Copied prompt brief");
+    if (target.dataset.jumpTurn) {
+      const el = document.getElementById(`turn-card-${target.dataset.jumpTurn}`);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
       return;
     }
 
-    if (target.id === "btn-refresh-detail") {
-      if (state.selectedJobId) await fetchJobDetail(state.selectedJobId, true);
+    if (target.dataset.copyPrompt) {
+      const t = findTurnByJobId(target.dataset.copyPrompt);
+      if (t) await copyText(t.clean_brief || t.prompt || "", "Copied prompt");
       return;
     }
 
-    if (target.id === "btn-attach-ctx") {
-      await handleAttachToPrompt(state.detailCache[state.selectedJobId]);
+    if (target.dataset.copyOutput) {
+      const t = findTurnByJobId(target.dataset.copyOutput);
+      if (t?.output) await copyText(t.output, "Copied response");
       return;
     }
 
-    if (target.id === "btn-verify-gemini") {
-      await handleSendToGemini(state.detailCache[state.selectedJobId]);
+    if (target.dataset.copyRaw) {
+      await copyText(target.dataset.copyRaw, "Copied ID");
+      return;
+    }
+
+    if (target.id === "btn-copy-all") {
+      const det = state.sessionCache[state.selectedSessionId];
+      if (det) await copyText(formatSessionAsMarkdown(det), "Copied full session");
+      return;
+    }
+
+    if (target.id === "btn-attach") {
+      await handleAttachSession(state.sessionCache[state.selectedSessionId]);
+      return;
+    }
+
+    if (target.id === "btn-verify-chat") {
+      await handleVerifyInChat(state.sessionCache[state.selectedSessionId]);
       return;
     }
 
     if (target.classList.contains("js-copy-code")) {
-      const pre = target.closest(".md-code-block")?.querySelector("code");
-      if (pre) await copyText(pre.textContent, "Copied code snippet");
+      const code = target.closest(".code-card")?.querySelector("code");
+      if (code) await copyText(code.textContent, "Copied code");
       return;
     }
 
     if (target.dataset.openFile) {
-      const uri = `file://${target.dataset.openFile}`;
+      const cleanPath = target.dataset.openFile;
       try {
         const res = await app.request(
           {
             method: "com.google.antigravity/toggle-aux-pane",
-            params: { tabType: "fileView", uri },
+            params: { tabType: "fileView", uri: `file://${cleanPath}` },
           },
           McpUiOpenLinkResultSchema
         );
         if (res?.isError) {
-          await copyText(target.dataset.openFile, "Copied file path (no side pane in global view)");
+          await copyText(cleanPath, "Copied path (open in side pane from a conversation)");
         }
       } catch (_) {
-        await copyText(target.dataset.openFile, "Copied file path");
+        await copyText(cleanPath, "Copied file path");
       }
       return;
     }
 
-    if (target.dataset.selectJob) {
-      const jid = target.dataset.selectJob;
+    if (target.dataset.selectSession) {
+      const sid = target.dataset.selectSession;
+      const changed = state.selectedSessionId !== sid;
       state.selectionEpoch += 1;
-      state.selectedJobId = jid;
-      state.mobileInspectorOpen = true;
+      state.selectedSessionId = sid;
+      state.mobileDetailOpen = true;
       renderApp();
-      await fetchJobDetail(jid, false);
+      if (changed) {
+        const scroller = document.getElementById("reader-scroll");
+        if (scroller) scroller.scrollTop = 0;
+      }
+      await fetchSessionDetail(sid, false);
     }
   });
 
@@ -1359,12 +1313,12 @@ function wireDelegatedEvents() {
   document.addEventListener("change", (e) => {
     if (e.target && (e.target.id === "launch-kind" || e.target.id === "launch-scope")) {
       const kindEl = document.getElementById("launch-kind");
-      const scopeWrap = document.getElementById("field-review-scope");
+      const revWrap = document.getElementById("review-extra-fields");
       const scopeEl = document.getElementById("launch-scope");
       const baseWrap = document.getElementById("field-base-branch");
-      if (kindEl && scopeWrap) {
+      if (kindEl && revWrap) {
         const isRev = kindEl.value === "review";
-        scopeWrap.style.display = isRev ? "" : "none";
+        revWrap.style.display = isRev ? "" : "none";
         if (baseWrap && scopeEl) {
           baseWrap.style.display = isRev && scopeEl.value === "base" ? "" : "none";
         }
@@ -1376,10 +1330,10 @@ function wireDelegatedEvents() {
     if (e.target && e.target.id === "form-launch") {
       e.preventDefault();
       const fd = new FormData(e.target);
-      const kind = String(fd.get("kind") || "review");
+      const kind = String(fd.get("kind") || "run");
       const prompt = String(fd.get("prompt") || "").trim();
       if (kind === "run" && !prompt) {
-        showToast("Prompt brief is required for a reasoning run", "err");
+        showToast("Please enter a question or brief", "err");
         return;
       }
       await handleLaunchTask({
@@ -1415,13 +1369,15 @@ function applyThemeContext(ctx) {
   }
 }
 
-// Register handlers BEFORE connect() so initial notifications are never missed
 let initialResultReceived = false;
 
 app.ontoolinput = ({ arguments: args }) => {
-  if (args && typeof args.job_id === "string" && args.job_id) {
+  if (args?.session_id) {
     state.selectionEpoch += 1;
-    state.selectedJobId = args.job_id;
+    state.selectedSessionId = String(args.session_id);
+  } else if (args?.job_id) {
+    state.selectionEpoch += 1;
+    state.selectedSessionId = `job:${args.job_id}`;
   }
 };
 
@@ -1438,7 +1394,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function boot() {
-  wireDelegatedEvents();
+  wireEvents();
   renderApp();
 
   try {
@@ -1449,24 +1405,21 @@ async function boot() {
     renderApp();
 
     setTimeout(() => {
-      if (!initialResultReceived) {
-        refreshDashboard(true);
-      }
-    }, 350);
+      if (!initialResultReceived) refreshDashboard(true);
+    }, 320);
 
-    // Adaptive non-overlapping polling loop
-    let lastTick = Date.now();
+    let lastPoll = Date.now();
     setInterval(() => {
-      if (!state.autoRefresh || !state.connected || document.hidden) return;
-      const hasActive = state.jobs.some((j) => isActiveStatus(j.status));
-      const intervalMs = hasActive ? 2500 : 12000;
-      if (Date.now() - lastTick >= intervalMs) {
-        lastTick = Date.now();
+      if (!state.connected || document.hidden) return;
+      const hasActive = state.sessions.some((s) => isActiveStatus(s.status));
+      const waitMs = hasActive ? 2500 : 15000;
+      if (Date.now() - lastPoll >= waitMs) {
+        lastPoll = Date.now();
         refreshDashboard(true);
       }
     }, 1000);
   } catch (err) {
-    showToast(`Bridge handshake pending: ${err.message || err}`, "err");
+    showToast(`Connecting: ${err.message || err}`, "err");
   }
 }
 

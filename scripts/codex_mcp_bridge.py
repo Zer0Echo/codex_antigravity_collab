@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 SERVER_NAME = "codex-collab-bridge"
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.7.0"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 UI_RESOURCE_URI = "ui://codex-collab/co-console.html"
 UI_RESOURCE_MIME = "text/html;profile=mcp-app"
@@ -2290,27 +2290,178 @@ def handle_codex_cancel(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
 # Co (Codex Collab) MCP App Console Handlers & UI Resource Loader
 # ---------------------------------------------------------------------------
 
-def _extract_prompt_preview(job_dir: Path, meta: Dict[str, Any], max_chars: int = 140) -> str:
+_TITLE_SKIP_PREFIXES: Tuple[str, ...] = (
+    "you are an ",
+    "you are a ",
+    "you are the ",
+    "act as an ",
+    "act as a ",
+    "act as the ",
+    "non-negotiable",
+    "do not modify",
+    "inspect only",
+    "verify with",
+    "repo root:",
+    "working dir:",
+)
+_REVIEW_WRAPPER_MARKER = "Specific review focus from orchestrator:\n"
+
+
+def _format_project_label(cwd: Optional[str]) -> Tuple[str, str]:
+    home = os.path.expanduser("~").rstrip("/")
+    raw = str(cwd or "").strip()
+    if not raw:
+        return ("Workspace", "~")
+    norm = raw.rstrip("/") or "/"
+    if norm == home:
+        return ("Home", "~")
+    pretty = ("~" + norm[len(home) :]) if (home and norm.startswith(home + "/")) else norm
+    proj = Path(norm).name or "Workspace"
+    return (proj, pretty)
+
+
+def _clean_inline_to_plain(text: str) -> str:
+    home = os.path.expanduser("~").rstrip("/")
+    s = text.strip()
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    if home:
+        s = s.replace(home + "/Projects/", "").replace(home + "/", "~/")
+    s = re.sub(r"^>+\s*", "", s)
+    s = re.sub(r"^(?:[-*+]|\d+\.)\s+", "", s)
+    s = s.replace("**", "").replace("__", "").replace("`", "").replace("(*\"", "(\"").replace("\"*)", "\")")
+    s = re.sub(r'^[\u201c"\'*]+|[\u201d"\'*]+$', "", s).strip()
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _strip_review_boilerplate(raw_prompt: str) -> str:
+    if _REVIEW_WRAPPER_MARKER in raw_prompt:
+        return raw_prompt.split(_REVIEW_WRAPPER_MARKER, 1)[1].strip()
+    return raw_prompt.strip()
+
+
+def _extract_human_title(job_dir: Path, meta: Dict[str, Any], max_chars: int = 104) -> str:
     prompt_file = job_dir / "prompt.txt"
-    if prompt_file.exists() and not prompt_file.is_symlink():
+    raw = ""
+    if prompt_file.exists() and not prompt_file.is_symlink() and prompt_file.is_file():
         try:
             with open(prompt_file, "r", encoding="utf-8", errors="replace") as f:
-                head = f.read(1200)
-            cleaned_lines = [
-                ln.strip()
-                for ln in head.splitlines()
-                if ln.strip() and not ln.strip().startswith("```")
-            ]
-            if cleaned_lines:
-                joined = " ".join(cleaned_lines[:2])
-                joined = re.sub(r"\s+", " ", joined).strip()
-                return (joined[: max_chars - 1] + "…") if len(joined) > max_chars else joined
+                raw = f.read(3200)
         except Exception:
-            pass
+            raw = ""
+
+    body = _strip_review_boilerplate(raw)
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("```")]
+
+    def _clip(candidate: str) -> str:
+        return (candidate[: max_chars - 1].rstrip() + "…") if len(candidate) > max_chars else candidate
+
+    for idx, ln in enumerate(lines):
+        if re.match(r"^#{1,3}\s*(Objective|Goal|Task|Question)\b", ln, re.I):
+            for nxt in lines[idx + 1 : idx + 6]:
+                if nxt.startswith("#"):
+                    break
+                c = _clean_inline_to_plain(nxt)
+                if len(c) >= 6 and not any(c.lower().startswith(p) for p in _TITLE_SKIP_PREFIXES):
+                    return _clip(c)
+
+    for ln in lines[:6]:
+        if ln.startswith(">"):
+            q = re.sub(r'^>+\s*(?:[^:\uff1a]{1,14}[:\uff1a]\s*(?=[\u201c"\'`]))?', "", ln)
+            c = _clean_inline_to_plain(q)
+            if len(c) >= 8:
+                return _clip(c)
+
+    for ln in lines[:12]:
+        if ln.startswith("#") or re.match(r"^---+$", ln) or ln.endswith("\uff1a") or ln.endswith(":"):
+            continue
+        c = _clean_inline_to_plain(ln)
+        if any(c.lower().startswith(p) for p in _TITLE_SKIP_PREFIXES):
+            m_on = re.search(r"\bon\s+\*\*([^*]+)\*\*", ln)
+            if m_on:
+                extracted = _clean_inline_to_plain(m_on.group(1))
+                if len(extracted) >= 6:
+                    return _clip(extracted)
+            continue
+        if len(c) >= 6:
+            return _clip(c)
+
+    if lines:
+        fallback = _clean_inline_to_plain(lines[0].lstrip("#").strip())
+        if fallback:
+            return _clip(fallback)
+
     mode = str(meta.get("mode") or "run")
-    if mode == "review":
-        return f"Adversarial code review in {Path(str(meta.get('cwd') or '.')).name or 'repo'}"
-    return f"{mode} ({job_dir.name})"
+    proj, _ = _format_project_label(meta.get("cwd"))
+    return f"Code review · {proj}" if mode == "review" else f"Reasoning run · {proj}"
+
+
+def _clean_activity_steps(raw_activity: List[str]) -> List[Dict[str, str]]:
+    """Collapse noisy `/bin/zsh -lc` `[in_progress]`/`[exit=0]` pairs into clean human-readable steps."""
+    steps: List[Dict[str, str]] = []
+    cmd_index: Dict[str, int] = {}
+    search_open_idx: Optional[int] = None
+
+    for raw in raw_activity:
+        line = str(raw or "").strip()
+        if not line or line.startswith("turn.completed") or line.startswith("thread.started"):
+            continue
+
+        if line == "item.started:web_search":
+            steps.append({"kind": "search", "status": "running", "text": "Web search"})
+            search_open_idx = len(steps) - 1
+            continue
+        if line == "item.completed:web_search":
+            if search_open_idx is not None and search_open_idx < len(steps):
+                steps[search_open_idx]["status"] = "done"
+                search_open_idx = None
+            else:
+                steps.append({"kind": "search", "status": "done", "text": "Web search"})
+            continue
+
+        if line.startswith("agent_message:"):
+            note = line[len("agent_message:") :].strip()
+            if note:
+                steps.append({"kind": "note", "status": "done", "text": note})
+            continue
+
+        if line.startswith("cmd:"):
+            body = line[4:].strip()
+            st = "done"
+            m_tail = re.search(r"\s+\[(in_progress|exit=-?\d+)\]$", body)
+            if m_tail:
+                tag = m_tail.group(1)
+                body = body[: m_tail.start()].strip()
+                if tag == "in_progress":
+                    st = "running"
+                elif tag == "exit=0":
+                    st = "done"
+                else:
+                    st = "err"
+
+            # Strip shell wrapper `/bin/zsh -lc '...'` or `/bin/bash -lc "..."`
+            m_sh = re.match(r"^(?:/usr)?/bin/(?:z|ba)?sh\s+-lc\s+(.*)$", body)
+            if m_sh:
+                inner = m_sh.group(1).strip()
+                if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in ("'", '"'):
+                    inner = inner[1:-1]
+                body = inner.replace('\\"', '"').replace("\\'", "'")
+
+            body = re.sub(r"\s+", " ", body).strip()
+            if body in cmd_index:
+                steps[cmd_index[body]]["status"] = st
+            else:
+                cmd_index[body] = len(steps)
+                steps.append({"kind": "cmd", "status": st, "text": body})
+            continue
+
+        steps.append({"kind": "event", "status": "done", "text": line})
+
+    return steps
+
+
+def _extract_prompt_preview(job_dir: Path, meta: Dict[str, Any], max_chars: int = 140) -> str:
+    return _extract_human_title(job_dir, meta, max_chars=max_chars)
 
 
 def _build_engine_info() -> Dict[str, Any]:
@@ -2390,6 +2541,14 @@ def _build_job_detail_payload(
     if prompt_trunc:
         prompt_text = prompt_text + "\n\n... [PROMPT TRUNCATED]"
     snap["prompt"] = prompt_text
+    snap["clean_brief"] = _strip_review_boilerplate(prompt_text)
+
+    meta_for_title = read_json_optional(job_dir / "meta.json") or snap
+    snap["title"] = _extract_human_title(job_dir, meta_for_title)
+    proj_name, pretty_cwd = _format_project_label(snap.get("cwd"))
+    snap["project"] = proj_name
+    snap["pretty_cwd"] = pretty_cwd
+    snap["clean_steps"] = _clean_activity_steps(snap.get("recent_activity") or [])
 
     stderr_path = job_dir / "stderr.log"
     st_tail = read_tail(stderr_path, max_lines=60)
@@ -2399,6 +2558,147 @@ def _build_job_detail_payload(
         snap.pop("stderr_tail", None)
 
     return snap
+
+
+def _session_key_for_job(job_id: str, meta: Dict[str, Any]) -> str:
+    ephemeral = bool(meta.get("ephemeral", False))
+    tid = None if ephemeral else meta.get("thread_id")
+    if tid and str(tid).strip():
+        return f"thread:{str(tid).strip()}"
+    return f"job:{job_id}"
+
+
+def _build_sessions_from_jobs(all_job_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for row in all_job_rows:
+        sk = str(row["session_id"])
+        grouped.setdefault(sk, []).append(row)
+
+    sessions: List[Dict[str, Any]] = []
+    for sk, members in grouped.items():
+        # Order turns chronologically (Turn 1 -> Turn 2 -> Turn 3)
+        ordered = sorted(
+            members,
+            key=lambda r: (int(r.get("turn_index") or 1), float(r.get("started_at") or 0.0)),
+        )
+        first = ordered[0]
+        latest = ordered[-1]
+        has_active = any(r.get("status") in ("starting", "running") for r in ordered)
+        active_job = next((r["job_id"] for r in reversed(ordered) if r.get("status") in ("starting", "running")), None)
+        status = "running" if has_active else str(latest.get("status") or "completed")
+        total_elapsed = round(sum(float(r.get("elapsed_seconds") or 0.0) for r in ordered), 2)
+        is_review = len(ordered) == 1 and first.get("mode") == "review"
+
+        sessions.append(
+            {
+                "session_id": sk,
+                "thread_id": first.get("thread_id"),
+                "kind": "review" if is_review else ("thread" if len(ordered) > 1 else "run"),
+                "title": first.get("title") or first.get("prompt_preview") or sk,
+                "latest_title": latest.get("title") if len(ordered) > 1 else None,
+                "project": first.get("project") or latest.get("project") or "Workspace",
+                "pretty_cwd": first.get("pretty_cwd") or latest.get("pretty_cwd") or "~",
+                "cwd": first.get("cwd") or latest.get("cwd"),
+                "status": status,
+                "active_job_id": active_job,
+                "turn_count": len(ordered),
+                "max_turn_index": max(int(r.get("turn_index") or 1) for r in ordered),
+                "model": latest.get("model"),
+                "effort": latest.get("effort"),
+                "ephemeral": bool(first.get("ephemeral", False)),
+                "worktree": any(bool(r.get("worktree", False)) for r in ordered),
+                "started_at": first.get("started_at"),
+                "updated_at": max(float(r.get("started_at") or 0.0) for r in ordered),
+                "total_elapsed_seconds": total_elapsed,
+                "job_ids": [r["job_id"] for r in ordered],
+                "latest_job_id": latest["job_id"],
+            }
+        )
+
+    sessions.sort(key=lambda s: float(s.get("updated_at") or 0.0), reverse=True)
+    return sessions
+
+
+def _build_session_detail_payload(
+    session_id: str,
+    tail_lines: int = 80,
+    max_output_chars: int = 180000,
+    is_preview: bool = False,
+) -> Dict[str, Any]:
+    sid = (session_id or "").strip()
+    if not sid:
+        raise ValueError("session_id must not be empty")
+
+    if sid.startswith("job:"):
+        target_jid = sid[4:].strip()
+        resolve_job_dir(target_jid)
+        turn = _build_job_detail_payload(
+            target_jid,
+            tail_lines=tail_lines,
+            max_output_chars=max_output_chars,
+            is_preview=is_preview,
+        )
+        return {
+            "session_id": sid,
+            "thread_id": turn.get("thread_id"),
+            "title": turn.get("title"),
+            "project": turn.get("project"),
+            "pretty_cwd": turn.get("pretty_cwd"),
+            "cwd": turn.get("cwd"),
+            "is_preview": is_preview,
+            "turns": [turn],
+        }
+
+    if not sid.startswith("thread:"):
+        # Allow passing a bare job_id for convenience
+        if JOB_ID_RE.match(sid):
+            return _build_session_detail_payload(
+                f"job:{sid}",
+                tail_lines=tail_lines,
+                max_output_chars=max_output_chars,
+                is_preview=is_preview,
+            )
+        raise ValueError(f"Invalid session_id format: {session_id!r}")
+
+    target_tid = sid[len("thread:") :].strip()
+    if not target_tid:
+        raise ValueError(f"Empty thread_id in session_id: {session_id!r}")
+
+    matched_dirs: List[Tuple[int, float, Path]] = []
+    for d in _list_sorted_job_dirs():
+        meta = read_json_optional(d / "meta.json")
+        if not meta or bool(meta.get("ephemeral", False)):
+            continue
+        if str(meta.get("thread_id") or "").strip() == target_tid:
+            t_idx = int(meta.get("turn_index") or 1)
+            s_at = float(meta.get("started_at") or meta.get("created_at") or 0.0)
+            matched_dirs.append((t_idx, s_at, d))
+
+    if not matched_dirs:
+        raise ValueError(f"Unknown or pruned session_id: {sid}")
+
+    matched_dirs.sort(key=lambda item: (item[0], item[1]))
+    per_turn_cap = max(12000, max_output_chars // max(1, len(matched_dirs))) if is_preview else max_output_chars
+    turns = [
+        _build_job_detail_payload(
+            d.name,
+            tail_lines=tail_lines,
+            max_output_chars=per_turn_cap,
+            is_preview=is_preview,
+        )
+        for _, _, d in matched_dirs
+    ]
+    first = turns[0]
+    return {
+        "session_id": sid,
+        "thread_id": target_tid,
+        "title": first.get("title"),
+        "project": first.get("project"),
+        "pretty_cwd": first.get("pretty_cwd"),
+        "cwd": first.get("cwd"),
+        "is_preview": is_preview,
+        "turns": turns,
+    }
 
 
 def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
@@ -2411,6 +2711,11 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
     except (TypeError, ValueError):
         limit = 60
 
+    raw_session_id = args.get("session_id")
+    if raw_session_id is not None and not isinstance(raw_session_id, str):
+        raise TypeError("session_id must be a string")
+    requested_session_id = (raw_session_id or "").strip()
+
     raw_job_id = args.get("job_id")
     if raw_job_id is not None and not isinstance(raw_job_id, str):
         raise TypeError("job_id must be a string")
@@ -2422,6 +2727,7 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
     engine = _build_engine_info()
 
     all_dirs = _list_sorted_job_dirs()
+    all_job_rows: List[Dict[str, Any]] = []
     jobs: List[Dict[str, Any]] = []
     last_job_by_thread: Dict[str, str] = {}
     total_retained = 0
@@ -2452,28 +2758,36 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
             if tid and str(tid) not in last_job_by_thread:
                 last_job_by_thread[str(tid)] = d.name
 
+            started = float(meta.get("started_at") or meta.get("created_at") or now)
+            fin = meta.get("finished_at")
+            elapsed = round(max(0.0, (float(fin) if fin is not None else now) - started), 2)
+            proj_name, pretty_cwd = _format_project_label(meta.get("cwd"))
+            human_title = _extract_human_title(d, meta)
+            row_obj = {
+                "job_id": d.name,
+                "session_id": _session_key_for_job(d.name, meta),
+                "mode": meta.get("mode"),
+                "status": st,
+                "thread_id": tid,
+                "turn_index": int(meta.get("turn_index") or 1),
+                "ephemeral": ephemeral,
+                "worktree": bool(meta.get("worktree", False)),
+                "effort": meta.get("effort"),
+                "model": meta.get("model"),
+                "sandbox": meta.get("sandbox"),
+                "started_at": round(started, 2),
+                "elapsed_seconds": elapsed,
+                "cwd": meta.get("cwd"),
+                "project": proj_name,
+                "pretty_cwd": pretty_cwd,
+                "title": human_title,
+                "prompt_preview": human_title,
+            }
+            all_job_rows.append(row_obj)
             if len(jobs) < limit:
-                started = float(meta.get("started_at") or meta.get("created_at") or now)
-                fin = meta.get("finished_at")
-                elapsed = round(max(0.0, (float(fin) if fin is not None else now) - started), 2)
-                jobs.append(
-                    {
-                        "job_id": d.name,
-                        "mode": meta.get("mode"),
-                        "status": st,
-                        "thread_id": tid,
-                        "turn_index": int(meta.get("turn_index") or 1),
-                        "ephemeral": ephemeral,
-                        "worktree": bool(meta.get("worktree", False)),
-                        "effort": meta.get("effort"),
-                        "model": meta.get("model"),
-                        "sandbox": meta.get("sandbox"),
-                        "started_at": round(started, 2),
-                        "elapsed_seconds": elapsed,
-                        "cwd": meta.get("cwd"),
-                        "prompt_preview": _extract_prompt_preview(d, meta),
-                    }
-                )
+                jobs.append(row_obj)
+
+    sessions = _build_sessions_from_jobs(all_job_rows)
 
     threads_list: List[Dict[str, Any]] = []
     raw_threads = read_json_optional(STATE_DIR / "threads.json") or {}
@@ -2494,6 +2808,17 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
     elif jobs:
         selected_id = jobs[0]["job_id"]
 
+    selected_session_id: Optional[str] = None
+    if requested_session_id:
+        if not any(s["session_id"] == requested_session_id for s in sessions):
+            raise ValueError(f"Unknown session_id: {requested_session_id}")
+        selected_session_id = requested_session_id
+    elif requested_job_id:
+        matched_row = next((r for r in all_job_rows if r["job_id"] == requested_job_id), None)
+        selected_session_id = str(matched_row["session_id"]) if matched_row else f"job:{requested_job_id}"
+    elif sessions:
+        selected_session_id = str(sessions[0]["session_id"])
+
     selected_detail: Optional[Dict[str, Any]] = None
     if selected_id:
         try:
@@ -2506,19 +2831,47 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
         except Exception:
             selected_detail = None
 
+    selected_session: Optional[Dict[str, Any]] = None
+    if selected_session_id:
+        try:
+            selected_session = _build_session_detail_payload(
+                selected_session_id,
+                tail_lines=40,
+                max_output_chars=36000,
+                is_preview=True,
+            )
+        except Exception:
+            selected_session = None
+
     return {
         "engine": engine,
         "inventory": {
             "total_retained_jobs": total_retained,
+            "total_sessions": len(sessions),
             "active_count": active_count,
             "completed_count": completed_count,
             "review_count": review_count,
         },
+        "sessions": sessions[:limit],
         "jobs": jobs,
         "threads": threads_list,
         "selected_job_id": selected_id,
         "selected_detail": selected_detail,
+        "selected_session_id": selected_session_id,
+        "selected_session": selected_session,
     }
+
+
+def handle_codex_session_detail(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    del wait_ctx
+    raw_sid = args.get("session_id")
+    if not isinstance(raw_sid, str):
+        raise TypeError("session_id must be a string")
+    try:
+        tail_lines = max(1, min(int(args.get("tail_lines", 80)), 200))
+    except (TypeError, ValueError):
+        tail_lines = 80
+    return _build_session_detail_payload(raw_sid.strip(), tail_lines=tail_lines, max_output_chars=180000, is_preview=False)
 
 
 def handle_codex_job_detail(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
@@ -2893,6 +3246,10 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional job_id to focus when opening or updating the Co console.",
                 },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session_id ('thread:<id>' or 'job:<id>') to focus.",
+                },
                 "limit": {
                     "type": "integer",
                     "default": 60,
@@ -2941,6 +3298,30 @@ TOOLS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "codex_session_detail",
+        "title": "Co Session Timeline Detail",
+        "description": "App-only helper returning chronological turn-by-turn conversation detail for a session_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "Session identifier ('thread:<thread_id>' or 'job:<job_id>').",
+                },
+                "tail_lines": {
+                    "type": "integer",
+                    "default": 80,
+                    "minimum": 1,
+                    "maximum": 200,
+                },
+            },
+            "required": ["session_id"],
+        },
+        "_meta": {
+            "ui": {"visibility": ["app"]},
+        },
+    },
+    {
         "name": "codex_set_defaults",
         "title": "Co Update Defaults",
         "description": "App-only helper persisting live default reasoning effort or model in ui_prefs.json.",
@@ -2980,6 +3361,7 @@ UI_RESOURCES: List[Dict[str, Any]] = [
 STRUCTURED_UI_TOOLS: Set[str] = {
     "codex_console",
     "codex_job_detail",
+    "codex_session_detail",
     "codex_set_defaults",
     "codex_cancel",
     "codex_status",
@@ -2994,6 +3376,7 @@ TOOL_HANDLERS = {
     "codex_cancel": handle_codex_cancel,
     "codex_console": handle_codex_console,
     "codex_job_detail": handle_codex_job_detail,
+    "codex_session_detail": handle_codex_session_detail,
     "codex_set_defaults": handle_codex_set_defaults,
 }
 
@@ -3049,10 +3432,10 @@ def execute_tool_payload(params: Dict[str, Any], wait_ctx: Optional[RequestWaitC
         and data.get("status") in ("failed", "exited_unknown")
     )
     if name == "codex_console" and isinstance(data, dict):
-        # Model-facing text summarizes status/metadata ONLY (omitting cross-workspace prompt_preview text),
+        # Model-facing text summarizes status/metadata ONLY (omitting cross-workspace prompt/title text),
         # while structuredContent delivers the full interactive UI payload to the Co iframe.
         sanitized_recent = [
-            {k: v for k, v in j.items() if k != "prompt_preview"}
+            {k: v for k, v in j.items() if k not in ("prompt_preview", "title")}
             for j in (data.get("jobs") or [])[:15]
             if isinstance(j, dict)
         ]
