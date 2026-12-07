@@ -26,8 +26,11 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 SERVER_NAME = "codex-collab-bridge"
-SERVER_VERSION = "1.5.1"
+SERVER_VERSION = "1.6.0"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+UI_RESOURCE_URI = "ui://codex-collab/co-console.html"
+UI_RESOURCE_MIME = "text/html;profile=mcp-app"
+UI_HTML_PATH = PLUGIN_ROOT / "ui" / "co_console.html"
 
 SUPPORTED_PROTOCOL_VERSIONS = (
     "2025-11-25",
@@ -56,6 +59,8 @@ KNOWN_STATE_FILES: Set[str] = {
     ".threads.json.lock",
     "requests.json",
     ".requests.json.lock",
+    "ui_prefs.json",
+    ".ui_prefs.json.lock",
 }
 ALLOWED_REVIEW_KEYS: Set[str] = {
     "cwd",
@@ -82,6 +87,7 @@ MAX_FILE_CHANGES = 200
 
 JOB_ID_RE = re.compile(r"^[a-z]+-\d{8}-\d{6}-[0-9a-f]{6,32}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
 WORKTREE_PATH_RE = re.compile(r"(/[^\s\"'`]+/worktrees/[^\s\"'`]+)")
 
 STATE_DIR = Path(
@@ -231,8 +237,14 @@ def read_json_strict_if_exists(path: Path) -> Dict[str, Any]:
 
 def with_file_lock(lock_path: Path, fn: Callable[[], Any]) -> Any:
     ensure_private_dir(lock_path.parent)
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    if lock_path.is_symlink():
+        raise RuntimeError(f"Refusing symlinked lock file: {lock_path}")
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), open_flags, 0o600)
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"Refusing non-regular lock file: {lock_path}")
         try:
             os.fchmod(fd, 0o600)
         except OSError:
@@ -364,23 +376,63 @@ except ValueError:
     DEFAULT_MAX_JOBS = 100
 
 
+_CODEX_VERSION_CACHE: Dict[str, str] = {}
+
+
+def get_codex_version_cached(codex_bin: str) -> str:
+    if not codex_bin:
+        return "not found"
+    cached = _CODEX_VERSION_CACHE.get(codex_bin)
+    if cached:
+        return cached
+    try:
+        res = subprocess.run(
+            [codex_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            env=build_child_env(codex_bin, {}),
+        )
+        if res.returncode == 0 and (res.stdout or "").strip():
+            ver = res.stdout.strip().splitlines()[0].strip()
+            if ver:
+                _CODEX_VERSION_CACHE[codex_bin] = ver
+                return ver
+    except Exception:
+        pass
+    return Path(codex_bin).name
+
+
 def get_live_defaults() -> Tuple[str, Optional[str], str, int, Dict[str, str]]:
     cfg_override = os.environ.get("CODEX_MCP_CONFIG_PATH", "").strip()
     cfg_path = Path(cfg_override) if cfg_override else (PLUGIN_ROOT / "mcp_config.json")
     cfg = read_json_strict_if_exists(cfg_path)
     srv_env = (((cfg.get("mcpServers") or {}).get("codex_collab") or {}).get("env")) or {}
     dotenv = load_local_dotenv()
+    ui_prefs = read_json_optional(STATE_DIR / "ui_prefs.json") or {}
 
     explicit_bin_raw = dotenv.get("CODEX_BIN") or srv_env.get("CODEX_BIN") or os.environ.get("CODEX_BIN")
     explicit_bin = str(explicit_bin_raw).strip() if explicit_bin_raw is not None else ""
     codex_bin = resolve_codex_bin(explicit_bin if explicit_bin else "")
 
     model = (
-        str(dotenv.get("CODEX_DEFAULT_MODEL") or srv_env.get("CODEX_DEFAULT_MODEL") or "").strip()
+        str(
+            dotenv.get("CODEX_DEFAULT_MODEL")
+            or ui_prefs.get("default_model")
+            or srv_env.get("CODEX_DEFAULT_MODEL")
+            or ""
+        ).strip()
         or DEFAULT_MODEL_ENV
     )
     eff = (
-        str(dotenv.get("CODEX_DEFAULT_EFFORT") or srv_env.get("CODEX_DEFAULT_EFFORT") or "").strip().lower()
+        str(
+            dotenv.get("CODEX_DEFAULT_EFFORT")
+            or ui_prefs.get("default_effort")
+            or srv_env.get("CODEX_DEFAULT_EFFORT")
+            or ""
+        )
+        .strip()
+        .lower()
         or DEFAULT_EFFORT
     )
     if eff not in VALID_EFFORTS:
@@ -667,7 +719,22 @@ def upsert_thread_record(
         return
 
     def _tx(data: Dict[str, Any]) -> Tuple[None, bool]:
-        rec = dict(data.get(thread_id) or {"thread_id": thread_id})
+        existing = data.get(thread_id)
+        rec = dict(existing if isinstance(existing, dict) else {"thread_id": thread_id})
+        existing_turn = int(rec.get("turn_index") or 0)
+        incoming_turn = updates.get("turn_index")
+        if incoming_turn is not None and existing_turn > int(incoming_turn):
+            # Reject stale snapshot publication from an older turn so it never downgrades turn_index or steals ownership
+            return None, False
+        if (
+            incoming_turn is not None
+            and existing_turn == int(incoming_turn)
+            and updates.get("active_job_id") is not None
+            and rec.get("active_job_id") is not None
+            and rec.get("active_job_id") != updates.get("active_job_id")
+            and expected_owner_job_id != rec.get("active_job_id")
+        ):
+            return None, False
         for k, v in updates.items():
             if k == "active_job_id" and v is None and expected_owner_job_id is not None:
                 if rec.get("active_job_id") != expected_owner_job_id:
@@ -945,7 +1012,7 @@ def peek_thread_started_id(events_path: Path) -> Optional[str]:
 
 
 def read_tail(path: Path, max_lines: int = 30, max_chars: int = 4000, max_bytes_seek: int = 32768) -> str:
-    if not path.exists():
+    if not path.exists() or path.is_symlink() or not path.is_file():
         return ""
     try:
         with open(path, "rb") as f:
@@ -963,9 +1030,10 @@ def read_tail(path: Path, max_lines: int = 30, max_chars: int = 4000, max_bytes_
 def read_final_output(job_dir: Path, parsed_events: Dict[str, Any]) -> Tuple[str, bool]:
     out_file = job_dir / "last_message.md"
     content = ""
-    if out_file.exists():
+    if out_file.exists() and not out_file.is_symlink() and out_file.is_file():
         try:
-            content = out_file.read_text(encoding="utf-8", errors="replace").strip()
+            with open(out_file, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read(MAX_INLINE_OUTPUT_CHARS + 1).strip()
         except Exception:
             content = ""
     if not content and parsed_events.get("last_agent_message"):
@@ -2048,22 +2116,37 @@ def handle_codex_wait(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContex
     return build_job_snapshot(job_id, tail_lines=tail_lines)
 
 
+def _list_sorted_job_dirs() -> List[Path]:
+    """List valid job receipt directories newest-first, tolerating concurrent pruning without raising."""
+    if not STATE_DIR.exists():
+        return []
+    entries: List[Tuple[float, Path]] = []
+    try:
+        candidates = list(STATE_DIR.iterdir())
+    except OSError:
+        return []
+    for p in candidates:
+        try:
+            if not p.is_dir() or p.is_symlink() or not JOB_ID_RE.match(p.name):
+                continue
+            meta_p = p / "meta.json"
+            if not meta_p.exists() or meta_p.is_symlink():
+                continue
+            entries.append((p.stat().st_mtime, p))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[0], reverse=True)
+    return [p for _, p in entries]
+
+
 def handle_codex_status(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
     del wait_ctx
     job_id = str(args.get("job_id") or "").strip()
     if not job_id:
         limit = max(1, min(int(args.get("limit", 10)), 50))
         jobs: List[Dict[str, Any]] = []
-        if STATE_DIR.exists():
-            dirs = sorted(
-                (
-                    p
-                    for p in STATE_DIR.iterdir()
-                    if p.is_dir() and not p.is_symlink() and JOB_ID_RE.match(p.name) and (p / "meta.json").exists()
-                ),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
+        dirs = _list_sorted_job_dirs()
+        if dirs:
             now = time.time()
             with JOBS_LOCK:
                 live_map = dict(LIVE_JOBS)
@@ -2201,6 +2284,301 @@ def handle_codex_cancel(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
     snap = build_job_snapshot(job_id, tail_lines=10)
     snap["terminated_process"] = terminated
     return snap
+
+
+# ---------------------------------------------------------------------------
+# Co (Codex Collab) MCP App Console Handlers & UI Resource Loader
+# ---------------------------------------------------------------------------
+
+def _extract_prompt_preview(job_dir: Path, meta: Dict[str, Any], max_chars: int = 140) -> str:
+    prompt_file = job_dir / "prompt.txt"
+    if prompt_file.exists() and not prompt_file.is_symlink():
+        try:
+            with open(prompt_file, "r", encoding="utf-8", errors="replace") as f:
+                head = f.read(1200)
+            cleaned_lines = [
+                ln.strip()
+                for ln in head.splitlines()
+                if ln.strip() and not ln.strip().startswith("```")
+            ]
+            if cleaned_lines:
+                joined = " ".join(cleaned_lines[:2])
+                joined = re.sub(r"\s+", " ", joined).strip()
+                return (joined[: max_chars - 1] + "…") if len(joined) > max_chars else joined
+        except Exception:
+            pass
+    mode = str(meta.get("mode") or "run")
+    if mode == "review":
+        return f"Adversarial code review in {Path(str(meta.get('cwd') or '.')).name or 'repo'}"
+    return f"{mode} ({job_dir.name})"
+
+
+def _build_engine_info() -> Dict[str, Any]:
+    codex_bin = ""
+    model: Optional[str] = DEFAULT_MODEL_ENV
+    eff = DEFAULT_EFFORT
+    max_jobs = DEFAULT_MAX_JOBS
+    bin_err: Optional[str] = None
+    try:
+        codex_bin, model, eff, max_jobs, _ = get_live_defaults()
+    except Exception as exc:
+        bin_err = str(exc)
+        ui_prefs = read_json_optional(STATE_DIR / "ui_prefs.json") or {}
+        if ui_prefs.get("default_model"):
+            model = str(ui_prefs["default_model"]).strip()
+        if str(ui_prefs.get("default_effort") or "").strip().lower() in VALID_EFFORTS:
+            eff = str(ui_prefs["default_effort"]).strip().lower()
+
+    info: Dict[str, Any] = {
+        "codex_bin": codex_bin,
+        "codex_version": get_codex_version_cached(codex_bin) if codex_bin else "codex missing",
+        "default_model": model or "default",
+        "default_effort": eff,
+        "max_jobs": max_jobs,
+        "max_concurrent": MAX_CONCURRENT_RUNNING,
+        "state_dir": str(STATE_DIR),
+        "server_version": SERVER_VERSION,
+    }
+    if bin_err:
+        info["binary_warning"] = bin_err
+    return info
+
+
+def _read_bounded_file(path: Path, max_chars: int) -> Tuple[str, bool]:
+    if not path.exists() or path.is_symlink() or not path.is_file():
+        return ("", False)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            chunk = f.read(max_chars + 1)
+        if len(chunk) > max_chars:
+            return (chunk[:max_chars], True)
+        return (chunk, False)
+    except Exception:
+        return ("", False)
+
+
+def _build_job_detail_payload(
+    job_id: str,
+    tail_lines: int = 80,
+    max_output_chars: int = 180000,
+    is_preview: bool = False,
+) -> Dict[str, Any]:
+    job_dir = resolve_job_dir(job_id)
+    snap = build_job_snapshot(job_id, tail_lines=tail_lines, include_output=False)
+
+    out_path = job_dir / "last_message.md"
+    raw_out, out_trunc = _read_bounded_file(out_path, max_output_chars)
+    output_text = raw_out.strip() if not out_trunc else raw_out
+    if not output_text and snap.get("status") in TERMINAL_STATUSES:
+        parsed_ev = parse_events_file(job_dir / "events.jsonl", tail_lines=10, allow_worktree_probe=False)
+        if parsed_ev.get("last_agent_message"):
+            fallback_msg = str(parsed_ev["last_agent_message"]).strip()
+            if len(fallback_msg) > max_output_chars:
+                output_text = fallback_msg[:max_output_chars]
+                out_trunc = True
+            else:
+                output_text = fallback_msg
+    if out_trunc:
+        output_text = output_text + f"\n\n... [TRUNCATED AT {max_output_chars} CHARS: {out_path}]"
+    snap["output"] = output_text
+    snap["output_truncated"] = out_trunc
+    snap["is_preview"] = is_preview
+
+    prompt_path = job_dir / "prompt.txt"
+    prompt_cap = 24000 if is_preview else 120000
+    prompt_text, prompt_trunc = _read_bounded_file(prompt_path, prompt_cap)
+    if prompt_trunc:
+        prompt_text = prompt_text + "\n\n... [PROMPT TRUNCATED]"
+    snap["prompt"] = prompt_text
+
+    stderr_path = job_dir / "stderr.log"
+    st_tail = read_tail(stderr_path, max_lines=60)
+    if st_tail:
+        snap["stderr_tail"] = st_tail
+    else:
+        snap.pop("stderr_tail", None)
+
+    return snap
+
+
+def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    del wait_ctx
+    raw_limit = args.get("limit", 60)
+    if isinstance(raw_limit, bool):
+        raise TypeError("limit must be an integer")
+    try:
+        limit = max(1, min(int(raw_limit), 100))
+    except (TypeError, ValueError):
+        limit = 60
+
+    raw_job_id = args.get("job_id")
+    if raw_job_id is not None and not isinstance(raw_job_id, str):
+        raise TypeError("job_id must be a string")
+    requested_job_id = (raw_job_id or "").strip()
+    if requested_job_id:
+        # Fail fast on malformed or nonexistent job_id instead of silently returning jobs[0]
+        resolve_job_dir(requested_job_id)
+
+    engine = _build_engine_info()
+
+    all_dirs = _list_sorted_job_dirs()
+    jobs: List[Dict[str, Any]] = []
+    last_job_by_thread: Dict[str, str] = {}
+    total_retained = 0
+    active_count = 0
+    completed_count = 0
+    review_count = 0
+
+    if all_dirs:
+        now = time.time()
+        with JOBS_LOCK:
+            live_map = dict(LIVE_JOBS)
+        for d in all_dirs:
+            meta = read_json_optional(d / "meta.json")
+            if not meta:
+                continue
+            meta = reconcile_orphaned_job_if_needed(d, meta, live_map.get(d.name))
+            total_retained += 1
+            st = meta.get("status")
+            if st in ("starting", "running"):
+                active_count += 1
+            elif st == "completed":
+                completed_count += 1
+            if meta.get("mode") == "review":
+                review_count += 1
+
+            ephemeral = bool(meta.get("ephemeral", False))
+            tid = None if ephemeral else meta.get("thread_id")
+            if tid and str(tid) not in last_job_by_thread:
+                last_job_by_thread[str(tid)] = d.name
+
+            if len(jobs) < limit:
+                started = float(meta.get("started_at") or meta.get("created_at") or now)
+                fin = meta.get("finished_at")
+                elapsed = round(max(0.0, (float(fin) if fin is not None else now) - started), 2)
+                jobs.append(
+                    {
+                        "job_id": d.name,
+                        "mode": meta.get("mode"),
+                        "status": st,
+                        "thread_id": tid,
+                        "turn_index": int(meta.get("turn_index") or 1),
+                        "ephemeral": ephemeral,
+                        "worktree": bool(meta.get("worktree", False)),
+                        "effort": meta.get("effort"),
+                        "model": meta.get("model"),
+                        "sandbox": meta.get("sandbox"),
+                        "started_at": round(started, 2),
+                        "elapsed_seconds": elapsed,
+                        "cwd": meta.get("cwd"),
+                        "prompt_preview": _extract_prompt_preview(d, meta),
+                    }
+                )
+
+    threads_list: List[Dict[str, Any]] = []
+    raw_threads = read_json_optional(STATE_DIR / "threads.json") or {}
+    for tid, rec in raw_threads.items():
+        if not isinstance(rec, dict) or rec.get("ephemeral"):
+            continue
+        item = dict(rec)
+        item["thread_id"] = str(rec.get("thread_id") or tid)
+        if item["thread_id"] in last_job_by_thread:
+            item["last_job_id"] = last_job_by_thread[item["thread_id"]]
+        threads_list.append(item)
+    threads_list.sort(key=lambda r: float(r.get("updated_at") or 0.0), reverse=True)
+    threads_list = threads_list[:50]
+
+    selected_id: Optional[str] = None
+    if requested_job_id:
+        selected_id = requested_job_id
+    elif jobs:
+        selected_id = jobs[0]["job_id"]
+
+    selected_detail: Optional[Dict[str, Any]] = None
+    if selected_id:
+        try:
+            selected_detail = _build_job_detail_payload(
+                selected_id,
+                tail_lines=40,
+                max_output_chars=24000,
+                is_preview=True,
+            )
+        except Exception:
+            selected_detail = None
+
+    return {
+        "engine": engine,
+        "inventory": {
+            "total_retained_jobs": total_retained,
+            "active_count": active_count,
+            "completed_count": completed_count,
+            "review_count": review_count,
+        },
+        "jobs": jobs,
+        "threads": threads_list,
+        "selected_job_id": selected_id,
+        "selected_detail": selected_detail,
+    }
+
+
+def handle_codex_job_detail(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    del wait_ctx
+    raw_jid = args.get("job_id")
+    if not isinstance(raw_jid, str):
+        raise TypeError("job_id must be a string")
+    job_id = raw_jid.strip()
+    try:
+        tail_lines = max(1, min(int(args.get("tail_lines", 80)), 200))
+    except (TypeError, ValueError):
+        tail_lines = 80
+    return _build_job_detail_payload(job_id, tail_lines=tail_lines, max_output_chars=180000, is_preview=False)
+
+
+def handle_codex_set_defaults(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    del wait_ctx
+    new_effort = args.get("default_effort")
+    new_model = args.get("default_model")
+
+    validated_effort: Optional[str] = None
+    validated_model: Optional[str] = None
+
+    if new_effort is not None:
+        if not isinstance(new_effort, str):
+            raise TypeError("default_effort must be a string")
+        eff_str = new_effort.strip().lower()
+        if eff_str not in VALID_EFFORTS:
+            raise ValueError(f"Invalid default_effort {new_effort!r}; expected one of {VALID_EFFORTS}")
+        validated_effort = eff_str
+
+    if new_model is not None:
+        if not isinstance(new_model, str):
+            raise TypeError("default_model must be a string")
+        mod_str = new_model.strip()
+        if not mod_str or not MODEL_SLUG_RE.match(mod_str):
+            raise ValueError(f"Invalid default_model slug: {new_model!r}")
+        validated_model = mod_str
+
+    if validated_effort is None and validated_model is None:
+        raise ValueError("Provide at least one of default_effort or default_model")
+
+    def _tx(cur: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        if validated_effort is not None:
+            cur["default_effort"] = validated_effort
+        if validated_model is not None:
+            cur["default_model"] = validated_model
+        cur["updated_at"] = time.time()
+        return dict(cur), True
+
+    prefs = _with_registry("ui_prefs.json", _tx)
+    return {"ok": True, "preferences": prefs, "engine": _build_engine_info()}
+
+
+def read_ui_console_html() -> str:
+    env_override = os.environ.get("CODEX_UI_HTML_PATH", "").strip()
+    html_path = Path(env_override) if env_override else UI_HTML_PATH
+    if not html_path.exists() or html_path.is_symlink() or not html_path.is_file():
+        raise FileNotFoundError(f"Co UI bundle missing: {html_path}")
+    return html_path.read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -2497,8 +2875,115 @@ TOOLS: List[Dict[str, Any]] = [
             },
             "required": ["job_id"],
         },
+        "_meta": {
+            "ui": {"visibility": ["model", "app"]},
+        },
+    },
+    {
+        "name": "codex_console",
+        "title": "Co",
+        "description": (
+            "Open or refresh the Co [27] (Codex Collab) visual console showing engine health, "
+            "live running jobs, retained audit & derivation receipts, and tracked multi-turn threads."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Optional job_id to focus when opening or updating the Co console.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "default": 60,
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Maximum number of recent jobs to include (default 60, max 100).",
+                },
+            },
+        },
+        "_meta": {
+            "ui": {
+                "resourceUri": UI_RESOURCE_URI,
+                "visibility": ["model", "app"],
+            },
+            "ui/resourceUri": UI_RESOURCE_URI,
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "global", "title": "Co"},
+                    {"type": "aux_pane", "title": "Co"},
+                ]
+            },
+        },
+    },
+    {
+        "name": "codex_job_detail",
+        "title": "Co Job Receipt Detail",
+        "description": "App-only helper returning full prompt, Markdown output, stream events, and metadata for a job_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Job ID to load.",
+                },
+                "tail_lines": {
+                    "type": "integer",
+                    "default": 80,
+                    "minimum": 1,
+                    "maximum": 200,
+                },
+            },
+            "required": ["job_id"],
+        },
+        "_meta": {
+            "ui": {"visibility": ["app"]},
+        },
+    },
+    {
+        "name": "codex_set_defaults",
+        "title": "Co Update Defaults",
+        "description": "App-only helper persisting live default reasoning effort or model in ui_prefs.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "default_effort": {
+                    "type": "string",
+                    "enum": list(VALID_EFFORTS),
+                },
+                "default_model": {
+                    "type": "string",
+                },
+            },
+        },
+        "_meta": {
+            "ui": {"visibility": ["app"]},
+        },
     },
 ]
+
+UI_RESOURCES: List[Dict[str, Any]] = [
+    {
+        "uri": UI_RESOURCE_URI,
+        "name": "Co Console",
+        "title": "Co",
+        "description": "Full-page Left Sidebar and Side Pane operational console for Co [27] (Codex Collab).",
+        "mimeType": UI_RESOURCE_MIME,
+        "_meta": {
+            "ui": {
+                "prefersBorder": False,
+            }
+        },
+    }
+]
+
+STRUCTURED_UI_TOOLS: Set[str] = {
+    "codex_console",
+    "codex_job_detail",
+    "codex_set_defaults",
+    "codex_cancel",
+    "codex_status",
+}
 
 TOOL_HANDLERS = {
     "codex_run": handle_codex_run,
@@ -2507,6 +2992,9 @@ TOOL_HANDLERS = {
     "codex_wait": handle_codex_wait,
     "codex_status": handle_codex_status,
     "codex_cancel": handle_codex_cancel,
+    "codex_console": handle_codex_console,
+    "codex_job_detail": handle_codex_job_detail,
+    "codex_set_defaults": handle_codex_set_defaults,
 }
 
 
@@ -2560,15 +3048,38 @@ def execute_tool_payload(params: Dict[str, Any], wait_ctx: Optional[RequestWaitC
         name in ("codex_run", "codex_reply", "codex_review", "codex_wait")
         and data.get("status") in ("failed", "exited_unknown")
     )
-    return {
+    if name == "codex_console" and isinstance(data, dict):
+        # Model-facing text summarizes status/metadata ONLY (omitting cross-workspace prompt_preview text),
+        # while structuredContent delivers the full interactive UI payload to the Co iframe.
+        sanitized_recent = [
+            {k: v for k, v in j.items() if k != "prompt_preview"}
+            for j in (data.get("jobs") or [])[:15]
+            if isinstance(j, dict)
+        ]
+        compact_text_obj = {
+            "engine": data.get("engine"),
+            "inventory": data.get("inventory"),
+            "selected_job_id": data.get("selected_job_id"),
+            "returned_jobs": len(data.get("jobs") or []),
+            "thread_count": len(data.get("threads") or []),
+            "recent_jobs": sanitized_recent,
+        }
+        text_str = json.dumps(compact_text_obj, ensure_ascii=False, indent=2)
+    else:
+        text_str = json.dumps(data, ensure_ascii=False, indent=2)
+
+    result_obj: Dict[str, Any] = {
         "content": [
             {
                 "type": "text",
-                "text": json.dumps(data, ensure_ascii=False, indent=2),
+                "text": text_str,
             }
         ],
         "isError": is_err,
     }
+    if name in STRUCTURED_UI_TOOLS and isinstance(data, dict):
+        result_obj["structuredContent"] = data
+    return result_obj
 
 
 def run_tool_with_registered_ctx(req_id: Any, params: Dict[str, Any], req_key: str, wait_ctx: RequestWaitContext) -> Dict[str, Any]:
@@ -2628,7 +3139,25 @@ def dispatch_async_batch(items: List[Any], started_mono: float) -> None:
         send_jsonrpc(responses)
 
 
+CLIENT_SUPPORTS_MCP_UI: bool = False
+
+
+def _visible_tools_for_client() -> List[Dict[str, Any]]:
+    if CLIENT_SUPPORTS_MCP_UI:
+        return TOOLS
+    # Non-UI MCP clients (such as Antigravity CLI) ignore `_meta.ui.visibility` and expose all
+    # listed tools to the LLM; hide `visibility == ["app"]` helpers from `tools/list` on those clients.
+    filtered: List[Dict[str, Any]] = []
+    for t in TOOLS:
+        vis = ((t.get("_meta") or {}).get("ui") or {}).get("visibility")
+        if vis == ["app"]:
+            continue
+        filtered.append(t)
+    return filtered
+
+
 def process_single_message(msg: Any, started_mono: float, allow_async_spawn: bool = True) -> Optional[Dict[str, Any]]:
+    global CLIENT_SUPPORTS_MCP_UI
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
         req_id = msg.get("id") if isinstance(msg, dict) and "id" in msg else None
         return make_error(req_id, -32600, "Invalid Request")
@@ -2662,11 +3191,19 @@ def process_single_message(msg: Any, started_mono: float, allow_async_spawn: boo
     if method == "initialize":
         requested_ver = str(params.get("protocolVersion") or "").strip()
         negotiated = requested_ver if requested_ver in SUPPORTED_PROTOCOL_VERSIONS else FALLBACK_PROTOCOL_VERSION
+        caps_in = params.get("capabilities") if isinstance(params.get("capabilities"), dict) else {}
+        exts_in = caps_in.get("extensions") if isinstance(caps_in.get("extensions"), dict) else {}
+        CLIENT_SUPPORTS_MCP_UI = bool(
+            "io.modelcontextprotocol/ui" in exts_in or "com.google.antigravity/ui" in exts_in
+        )
         return make_result(
             req_id,
             {
                 "protocolVersion": negotiated,
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {
+                    "tools": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                },
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             },
         )
@@ -2675,7 +3212,38 @@ def process_single_message(msg: Any, started_mono: float, allow_async_spawn: boo
         return make_result(req_id, {})
 
     if method == "tools/list":
-        return make_result(req_id, {"tools": TOOLS})
+        return make_result(req_id, {"tools": _visible_tools_for_client()})
+
+    if method == "resources/list":
+        return make_result(req_id, {"resources": UI_RESOURCES})
+
+    if method == "resources/templates/list":
+        return make_result(req_id, {"resourceTemplates": []})
+
+    if method == "resources/read":
+        raw_uri = params.get("uri")
+        if not isinstance(raw_uri, str) or not raw_uri.strip():
+            return make_error(req_id, -32602, "Invalid params: 'uri' must be a non-empty string")
+        uri = raw_uri.strip()
+        if uri != UI_RESOURCE_URI:
+            return make_error(req_id, -32002, f"Resource not found: {uri}", {"uri": uri})
+        try:
+            html_doc = read_ui_console_html()
+        except Exception as exc:
+            return make_error(req_id, -32603, f"Failed to read UI resource: {exc}")
+        return make_result(
+            req_id,
+            {
+                "contents": [
+                    {
+                        "uri": UI_RESOURCE_URI,
+                        "mimeType": UI_RESOURCE_MIME,
+                        "text": html_doc,
+                        "_meta": {"ui": {"prefersBorder": False}},
+                    }
+                ]
+            },
+        )
 
     if method == "tools/call":
         # Register cancellation context BEFORE spawning the worker thread to prevent early-cancel race

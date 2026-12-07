@@ -12,7 +12,7 @@ description: >-
 
 # Codex Collaboration SOP (Gemini Orchestrator -> GPT Specialist)
 
-This plugin connects Antigravity (Gemini) to the local OpenAI Codex CLI (`codex`) through a zero-dependency **Hardened Hybrid Sync/Async MCP Bridge** (`codex_collab`, `v1.3.0`).
+This plugin (**Co [27] — Codex Collab**) connects Antigravity (Gemini) to the local OpenAI Codex CLI (`codex`) through a zero-dependency **Hardened Hybrid Sync/Async MCP Bridge** (`codex_collab`, `v1.6.0`) with an interactive **Co** console in the Left Sidebar and Side Pane.
 
 ## 1. Available MCP Tools
 
@@ -26,6 +26,7 @@ Locate the MCP server whose name ends with `codex_collab` (plugin-namespaced, e.
 | `codex_wait` | Block up to `timeout_seconds` (max `150s`) | Cleanly waits on a running `job_id` and returns final output or fresh progress events. |
 | `codex_status` | Non-blocking peek or job listing | Pass `job_id` to inspect live progress/artifacts; omit `job_id` to list recent jobs. |
 | `codex_cancel` | Abort a running background job | Verified process-group termination (`SIGTERM` -> `SIGKILL`); safe no-op on already finished jobs. |
+| `codex_console` | Open/refresh the **Co** UI console | Opens or updates the interactive **Co** Side Pane / Left Sidebar MCP App showing live jobs, retained audit receipts, and active threads. |
 
 All job logs, prompts, JSONL event streams, and final outputs persist privately (`0700`/`0600`) under `~/.gemini/codex-collab-jobs/<job_id>/`.
 
