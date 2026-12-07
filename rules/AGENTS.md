@@ -23,6 +23,7 @@ Handle directly without delegating: routine codebase exploration, file reading, 
 - **Default Model**: Always use the strongest model configured via `CODEX_DEFAULT_MODEL` (currently **`gpt-6.2-astra`**). Do not downgrade unless the user explicitly asks for faster/lighter execution.
 - **Default Effort (`max`)**: Use `effort="max"` for tasks prioritizing maximum single-thread reasoning depth (mathematical derivations, theorem/proof verification, falsification critique, numerical stability, stubborn bug root-causing, and adversarial code review).
 - **Multi-Task Collaboration (`ultra`)**: Use `effort="ultra"` (maximum reasoning with automatic task delegation inside Codex) when a task spans multiple files/subsystems, requires broad architectural synthesis, or benefits from Codex internally decomposing and delegating parallel subtasks.
+- **Speed Tier (`fast` / `speed`)**: Omit `fast` / `speed` by default so calls follow the user's `~/.codex/config.toml` and **Co** topbar speed toggle (`CODEX_DEFAULT_SPEED`). Pass `fast=true` (`service_tier="priority"`, ~2x speed) or `speed="ultrafast"` when the user asks for accelerated execution, or `fast=false` (`service_tier="default"`, 1x quota) when conserving usage quota on non-urgent background runs.
 
 ## Session Management Policy
 

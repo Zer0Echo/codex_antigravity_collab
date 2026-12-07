@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 SERVER_NAME = "codex-collab-bridge"
-SERVER_VERSION = "1.8.0"
+SERVER_VERSION = "1.9.0"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 UI_RESOURCE_URI = "ui://codex-collab/co-console.html"
 UI_RESOURCE_MIME = "text/html;profile=mcp-app"
@@ -44,6 +44,21 @@ FALLBACK_PROTOCOL_VERSION = "2025-03-26"
 
 VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+VALID_SPEEDS = ("inherit", "standard", "fast", "ultrafast")
+SPEED_ALIASES: Dict[str, str] = {
+    "inherit": "inherit",
+    "auto": "inherit",
+    "standard": "standard",
+    "default": "standard",
+    "fast": "fast",
+    "priority": "fast",
+    "ultrafast": "ultrafast",
+}
+SPEED_TO_SERVICE_TIER: Dict[str, str] = {
+    "standard": "default",
+    "fast": "priority",
+    "ultrafast": "ultrafast",
+}
 TERMINAL_STATUSES = ("completed", "failed", "cancelled", "exited_unknown")
 DEFINITIVE_TERMINAL_STATUSES = ("completed", "failed", "cancelled")
 
@@ -75,6 +90,8 @@ ALLOWED_REVIEW_KEYS: Set[str] = {
     "prompt",
     "effort",
     "model",
+    "fast",
+    "speed",
     "ephemeral",
     "wait_seconds",
     "request_id",
@@ -377,10 +394,52 @@ def resolve_codex_bin(explicit_hint: Optional[str] = None) -> str:
 DEFAULT_MODEL_ENV = os.environ.get("CODEX_DEFAULT_MODEL", "").strip() or None
 _RAW_DEFAULT_EFFORT = os.environ.get("CODEX_DEFAULT_EFFORT", "max").strip().lower()
 DEFAULT_EFFORT = _RAW_DEFAULT_EFFORT if _RAW_DEFAULT_EFFORT in VALID_EFFORTS else "max"
+_RAW_DEFAULT_SPEED = os.environ.get("CODEX_DEFAULT_SPEED", "inherit").strip().lower()
+DEFAULT_SPEED = SPEED_ALIASES.get(_RAW_DEFAULT_SPEED, "inherit")
 try:
     DEFAULT_MAX_JOBS = max(1, int(os.environ.get("CODEX_MAX_JOBS", "100")))
 except ValueError:
     DEFAULT_MAX_JOBS = 100
+
+
+def normalize_speed_mode(raw: Any, field_name: str = "speed") -> str:
+    if not isinstance(raw, str):
+        raise TypeError(f"{field_name} must be a string")
+    cleaned = raw.strip().lower()
+    if cleaned not in SPEED_ALIASES:
+        raise ValueError(
+            f"Invalid {field_name} {raw!r}; expected one of {VALID_SPEEDS} (or aliases 'auto', 'default', 'priority')"
+        )
+    return SPEED_ALIASES[cleaned]
+
+
+def detect_codex_config_speed() -> str:
+    """Read-only inspection of top-level `service_tier` in `$CODEX_HOME/config.toml` (`~/.codex/config.toml`)."""
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    cfg_dir = Path(os.path.expanduser(codex_home)) if codex_home else Path(os.path.expanduser("~/.codex"))
+    toml_path = cfg_dir / "config.toml"
+    if not toml_path.is_file() or toml_path.is_symlink():
+        return "standard"
+    try:
+        with open(toml_path, "r", encoding="utf-8", errors="ignore") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                # Stop at the first TOML table header so only top-level keys are inspected
+                if line.startswith("["):
+                    break
+                m = re.match(r'^service_tier\s*=\s*["\']([^"\']+)["\']', line)
+                if m:
+                    tier_val = m.group(1).strip().lower()
+                    if tier_val in ("priority", "fast"):
+                        return "fast"
+                    if tier_val == "ultrafast":
+                        return "ultrafast"
+                    return "standard"
+    except Exception:
+        return "standard"
+    return "standard"
 
 
 _CODEX_VERSION_CACHE: Dict[str, str] = {}
@@ -410,7 +469,7 @@ def get_codex_version_cached(codex_bin: str) -> str:
     return Path(codex_bin).name
 
 
-def get_live_defaults() -> Tuple[str, Optional[str], str, int, Dict[str, str]]:
+def get_live_defaults() -> Tuple[str, Optional[str], str, str, int, Dict[str, str]]:
     cfg_override = os.environ.get("CODEX_MCP_CONFIG_PATH", "").strip()
     cfg_path = Path(cfg_override) if cfg_override else (PLUGIN_ROOT / "mcp_config.json")
     cfg = read_json_strict_if_exists(cfg_path)
@@ -445,6 +504,18 @@ def get_live_defaults() -> Tuple[str, Optional[str], str, int, Dict[str, str]]:
     if eff not in VALID_EFFORTS:
         eff = DEFAULT_EFFORT
 
+    raw_speed = (
+        str(
+            dotenv.get("CODEX_DEFAULT_SPEED")
+            or ui_prefs.get("default_speed")
+            or srv_env.get("CODEX_DEFAULT_SPEED")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    default_speed = SPEED_ALIASES.get(raw_speed, DEFAULT_SPEED) if raw_speed else DEFAULT_SPEED
+
     raw_max = dotenv.get("CODEX_MAX_JOBS") or srv_env.get("CODEX_MAX_JOBS") or DEFAULT_MAX_JOBS
     try:
         max_jobs = max(1, int(raw_max))
@@ -456,7 +527,7 @@ def get_live_defaults() -> Tuple[str, Optional[str], str, int, Dict[str, str]]:
         if dotenv.get(secret_key):
             secret_env[secret_key] = dotenv[secret_key]
 
-    return codex_bin, model, eff, max_jobs, secret_env
+    return codex_bin, model, eff, default_speed, max_jobs, secret_env
 
 
 def build_child_env(codex_bin: str, secret_env: Dict[str, str]) -> Dict[str, str]:
@@ -659,6 +730,8 @@ def claim_or_prepare_reply_turn(
                             "ephemeral": bool(meta.get("ephemeral", False)),
                             "model": meta.get("model"),
                             "effort": meta.get("effort"),
+                            "speed": meta.get("speed"),
+                            "effective_speed": meta.get("effective_speed"),
                             "conversation_id": meta.get("conversation_id"),
                             "turn_index": int(meta.get("turn_index") or 1),
                             "active_job_id": d.name if meta.get("status") in ("starting", "running") else None,
@@ -1134,6 +1207,10 @@ def maybe_publish_live_thread_id(job_dir: Path, meta: Dict[str, Any], live: Opti
             "turn_index": int(meta.get("turn_index") or 1),
             "active_job_id": job_dir.name,
         }
+        if meta.get("speed"):
+            rec_patch["speed"] = str(meta["speed"])
+        if meta.get("effective_speed"):
+            rec_patch["effective_speed"] = str(meta["effective_speed"])
         if meta.get("conversation_id"):
             rec_patch["conversation_id"] = str(meta["conversation_id"])
         upsert_thread_record(tid, rec_patch)
@@ -1178,6 +1255,7 @@ def build_job_snapshot(job_id: str, tail_lines: int = 25, include_output: bool =
     turn_index = int(meta.get("turn_index") or 1)
     ephemeral = bool(meta.get("ephemeral", False))
 
+    eff_speed = meta.get("effective_speed")
     snap: Dict[str, Any] = {
         "job_id": job_id,
         "mode": meta.get("mode"),
@@ -1189,6 +1267,8 @@ def build_job_snapshot(job_id: str, tail_lines: int = 25, include_output: bool =
         "sandbox": meta.get("sandbox"),
         "effort": meta.get("effort"),
         "model": meta.get("model"),
+        "speed": eff_speed,
+        "fast": eff_speed in ("fast", "ultrafast") if eff_speed else None,
         "worktree": is_wt,
         "elapsed_seconds": elapsed,
         "exit_code": meta.get("exit_code"),
@@ -1369,6 +1449,8 @@ def spawn_codex_job(
     sandbox: str,
     effort: Optional[str],
     model: Optional[str],
+    speed: str,
+    effective_speed: str,
     worktree: bool,
     ephemeral: bool,
     turn_index: int,
@@ -1413,6 +1495,8 @@ def spawn_codex_job(
             "sandbox": sandbox,
             "effort": effort,
             "model": model,
+            "speed": speed,
+            "effective_speed": effective_speed,
             "worktree": worktree,
             "ephemeral": ephemeral,
             "turn_index": turn_index,
@@ -1590,6 +1674,8 @@ def spawn_codex_job(
                             "ephemeral": False,
                             "model": model,
                             "effort": effort,
+                            "speed": speed,
+                            "effective_speed": effective_speed,
                             "turn_index": turn_index,
                             "active_job_id": None,
                         }
@@ -1643,13 +1729,67 @@ def spawn_codex_job(
 # Tool Handlers
 # ---------------------------------------------------------------------------
 
+def _resolve_call_speed(
+    args: Dict[str, Any],
+    live_default_speed: str,
+    extra_config: List[str],
+) -> Tuple[str, Optional[str], str]:
+    """Resolve `(requested_speed, service_tier_cli_value, effective_speed)` from `fast`, `speed`,
+    `extra_config`, live defaults, and `$CODEX_HOME/config.toml`."""
+    raw_fast = args.get("fast")
+    if raw_fast is not None and not isinstance(raw_fast, bool):
+        raise ValueError("fast must be a boolean (true or false)")
+
+    raw_speed = args.get("speed")
+    parsed_speed: Optional[str] = None
+    if raw_speed is not None and str(raw_speed).strip() != "":
+        parsed_speed = normalize_speed_mode(raw_speed, field_name="speed")
+
+    if raw_fast is not None and parsed_speed is not None:
+        if raw_fast is True and parsed_speed in ("standard", "ultrafast"):
+            raise ValueError(
+                f"Conflicting arguments: fast=true cannot be combined with speed={raw_speed!r} "
+                "(use fast=true for Fast mode or speed='ultrafast' alone for Ultrafast mode)"
+            )
+        if raw_fast is False and parsed_speed in ("fast", "ultrafast"):
+            raise ValueError(f"Conflicting arguments: fast=false cannot be combined with speed={raw_speed!r}")
+
+    if raw_fast is True:
+        requested_speed = "fast"
+    elif raw_fast is False:
+        requested_speed = "standard"
+    elif parsed_speed is not None:
+        requested_speed = parsed_speed
+    else:
+        requested_speed = live_default_speed
+
+    # Check if caller explicitly supplied `-c service_tier=...` in extra_config
+    explicit_extra_tier: Optional[str] = None
+    for kv in extra_config:
+        m = re.match(r"^\s*service_tier\s*=\s*(.+)$", kv)
+        if m:
+            explicit_extra_tier = m.group(1).strip().strip("\"'").lower()
+
+    if explicit_extra_tier is not None:
+        eff_from_extra = (
+            "fast"
+            if explicit_extra_tier in ("priority", "fast")
+            else ("ultrafast" if explicit_extra_tier == "ultrafast" else "standard")
+        )
+        return (requested_speed, None, eff_from_extra)
+
+    service_tier = SPEED_TO_SERVICE_TIER.get(requested_speed)
+    effective_speed = detect_codex_config_speed() if requested_speed == "inherit" else requested_speed
+    return (requested_speed, service_tier, effective_speed)
+
+
 def validate_common_args(
     args: Dict[str, Any],
     *,
     default_effort: Optional[str] = None,
     allow_worktree: bool = True,
 ) -> Dict[str, Any]:
-    codex_bin, live_default_model, live_default_effort, live_max_jobs, secret_env = get_live_defaults()
+    codex_bin, live_default_model, live_default_effort, live_default_speed, live_max_jobs, secret_env = get_live_defaults()
     effective_default_effort = default_effort if default_effort is not None else live_default_effort
 
     cwd_raw = args.get("cwd") or os.path.expanduser("~")
@@ -1708,6 +1848,8 @@ def validate_common_args(
         raise ValueError("extra_config must be a list of 'key=value' strings")
     extra_config = [str(c) for c in extra_config_raw if str(c).strip()]
 
+    requested_speed, service_tier, effective_speed = _resolve_call_speed(args, live_default_speed, extra_config)
+
     wait_seconds = args.get("wait_seconds", DEFAULT_WAIT_SECONDS)
     try:
         wait_seconds = int(wait_seconds)
@@ -1741,6 +1883,9 @@ def validate_common_args(
         "sandbox": sandbox,
         "effort": effort,
         "model": model,
+        "speed": requested_speed,
+        "service_tier": service_tier,
+        "effective_speed": effective_speed,
         "worktree": worktree,
         "images": images,
         "add_dirs": add_dirs,
@@ -1802,6 +1947,8 @@ def handle_codex_run(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext
         cmd.extend(["-m", cfg["model"]])
     if cfg["effort"]:
         cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
+    if cfg["service_tier"]:
+        cmd.extend(["-c", f'service_tier="{cfg["service_tier"]}"'])
     for kv in cfg["extra_config"]:
         cmd.extend(["-c", kv])
     for img in cfg["images"]:
@@ -1823,6 +1970,8 @@ def handle_codex_run(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext
         sandbox=cfg["sandbox"],
         effort=cfg["effort"],
         model=cfg["model"],
+        speed=cfg["speed"],
+        effective_speed=cfg["effective_speed"],
         worktree=cfg["worktree"],
         ephemeral=ephemeral,
         turn_index=1,
@@ -1886,6 +2035,12 @@ def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitConte
             reply_args["model"] = str(claimed["model"])
         if not reply_args.get("effort") and claimed.get("effort"):
             reply_args["effort"] = str(claimed["effort"])
+        if (
+            reply_args.get("fast") is None
+            and not reply_args.get("speed")
+            and claimed.get("speed") in ("standard", "fast", "ultrafast")
+        ):
+            reply_args["speed"] = str(claimed["speed"])
         if not reply_args.get("conversation_id") and claimed.get("conversation_id"):
             reply_args["conversation_id"] = str(claimed["conversation_id"])
 
@@ -1914,6 +2069,8 @@ def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitConte
         cmd.extend(["-m", cfg["model"]])
     if cfg["effort"]:
         cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
+    if cfg["service_tier"]:
+        cmd.extend(["-c", f'service_tier="{cfg["service_tier"]}"'])
     for kv in cfg["extra_config"]:
         cmd.extend(["-c", kv])
     for img in cfg["images"]:
@@ -1935,6 +2092,8 @@ def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitConte
         sandbox=cfg["sandbox"],
         effort=cfg["effort"],
         model=cfg["model"],
+        speed=cfg["speed"],
+        effective_speed=cfg["effective_speed"],
         worktree=inherited_worktree,
         ephemeral=False,
         turn_index=int(claimed.get("turn_index") or 2),
@@ -2039,6 +2198,8 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
             cmd.extend(["-m", cfg["model"]])
         if cfg["effort"]:
             cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
+        if cfg["service_tier"]:
+            cmd.extend(["-c", f'service_tier="{cfg["service_tier"]}"'])
         cmd.extend(["--json", "--color", "never", "-o", str(out_path), "-"])
         return spawn_codex_job(
             mode="review",
@@ -2050,6 +2211,8 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
             sandbox="read-only",
             effort=cfg["effort"],
             model=cfg["model"],
+            speed=cfg["speed"],
+            effective_speed=cfg["effective_speed"],
             worktree=False,
             ephemeral=ephemeral,
             turn_index=1,
@@ -2089,6 +2252,8 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
         cmd.extend(["-m", cfg["model"]])
     if cfg["effort"]:
         cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
+    if cfg["service_tier"]:
+        cmd.extend(["-c", f'service_tier="{cfg["service_tier"]}"'])
     cmd.extend(["--json", "-o", str(out_path)])
 
     prompt_stdin: Optional[str] = None
@@ -2106,6 +2271,8 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
         sandbox="read-only",
         effort=cfg["effort"],
         model=cfg["model"],
+        speed=cfg["speed"],
+        effective_speed=cfg["effective_speed"],
         worktree=False,
         ephemeral=ephemeral,
         turn_index=1,
@@ -2215,6 +2382,7 @@ def handle_codex_status(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
                         "ephemeral": ephemeral,
                         "effort": meta.get("effort"),
                         "model": meta.get("model"),
+                        "speed": meta.get("effective_speed"),
                         "sandbox": meta.get("sandbox"),
                         "elapsed_seconds": elapsed,
                         "cwd": meta.get("cwd"),
@@ -2514,10 +2682,11 @@ def _build_engine_info() -> Dict[str, Any]:
     codex_bin = ""
     model: Optional[str] = DEFAULT_MODEL_ENV
     eff = DEFAULT_EFFORT
+    default_speed = DEFAULT_SPEED
     max_jobs = DEFAULT_MAX_JOBS
     bin_err: Optional[str] = None
     try:
-        codex_bin, model, eff, max_jobs, _ = get_live_defaults()
+        codex_bin, model, eff, default_speed, max_jobs, _ = get_live_defaults()
     except Exception as exc:
         bin_err = str(exc)
         ui_prefs = read_json_optional(STATE_DIR / "ui_prefs.json") or {}
@@ -2525,12 +2694,21 @@ def _build_engine_info() -> Dict[str, Any]:
             model = str(ui_prefs["default_model"]).strip()
         if str(ui_prefs.get("default_effort") or "").strip().lower() in VALID_EFFORTS:
             eff = str(ui_prefs["default_effort"]).strip().lower()
+        raw_sp = str(ui_prefs.get("default_speed") or "").strip().lower()
+        if raw_sp in SPEED_ALIASES:
+            default_speed = SPEED_ALIASES[raw_sp]
+
+    codex_cfg_speed = detect_codex_config_speed()
+    effective_speed = codex_cfg_speed if default_speed == "inherit" else default_speed
 
     info: Dict[str, Any] = {
         "codex_bin": codex_bin,
         "codex_version": get_codex_version_cached(codex_bin) if codex_bin else "codex missing",
         "default_model": model or "default",
         "default_effort": eff,
+        "default_speed": default_speed,
+        "codex_config_speed": codex_cfg_speed,
+        "effective_speed": effective_speed,
         "max_jobs": max_jobs,
         "max_concurrent": MAX_CONCURRENT_RUNNING,
         "state_dir": str(STATE_DIR),
@@ -3113,6 +3291,7 @@ def _build_sessions_from_jobs(all_job_rows: List[Dict[str, Any]]) -> List[Dict[s
                 "max_turn_index": max(int(r.get("turn_index") or 1) for r in ordered),
                 "model": latest.get("model"),
                 "effort": latest.get("effort"),
+                "speed": latest.get("speed"),
                 "ephemeral": bool(first.get("ephemeral", False)),
                 "worktree": any(bool(r.get("worktree", False)) for r in ordered),
                 "started_at": first.get("started_at"),
@@ -3315,6 +3494,7 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
                 "worktree": bool(meta.get("worktree", False)),
                 "effort": meta.get("effort"),
                 "model": meta.get("model"),
+                "speed": meta.get("effective_speed"),
                 "sandbox": meta.get("sandbox"),
                 "started_at": round(started, 2),
                 "elapsed_seconds": elapsed,
@@ -3434,9 +3614,11 @@ def handle_codex_set_defaults(args: Dict[str, Any], wait_ctx: Optional[RequestWa
     del wait_ctx
     new_effort = args.get("default_effort")
     new_model = args.get("default_model")
+    new_speed = args.get("default_speed")
 
     validated_effort: Optional[str] = None
     validated_model: Optional[str] = None
+    validated_speed: Optional[str] = None
 
     if new_effort is not None:
         if not isinstance(new_effort, str):
@@ -3454,14 +3636,19 @@ def handle_codex_set_defaults(args: Dict[str, Any], wait_ctx: Optional[RequestWa
             raise ValueError(f"Invalid default_model slug: {new_model!r}")
         validated_model = mod_str
 
-    if validated_effort is None and validated_model is None:
-        raise ValueError("Provide at least one of default_effort or default_model")
+    if new_speed is not None:
+        validated_speed = normalize_speed_mode(new_speed, field_name="default_speed")
+
+    if validated_effort is None and validated_model is None and validated_speed is None:
+        raise ValueError("Provide at least one of default_effort, default_model, or default_speed")
 
     def _tx(cur: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
         if validated_effort is not None:
             cur["default_effort"] = validated_effort
         if validated_model is not None:
             cur["default_model"] = validated_model
+        if validated_speed is not None:
+            cur["default_speed"] = validated_speed
         cur["updated_at"] = time.time()
         return dict(cur), True
 
@@ -3518,6 +3705,15 @@ TOOLS: List[Dict[str, Any]] = [
                 "model": {
                     "type": "string",
                     "description": "Optional Codex model slug override. Omit by default to use CODEX_DEFAULT_MODEL from mcp_config.json.",
+                },
+                "fast": {
+                    "type": "boolean",
+                    "description": "Optional speed shorthand: true forces Fast mode (~2x speed, service_tier='priority'); false forces Standard speed (1x quota, service_tier='default'). Omit to follow Co default / ~/.codex/config.toml.",
+                },
+                "speed": {
+                    "type": "string",
+                    "enum": list(VALID_SPEEDS),
+                    "description": "Optional speed tier override: 'inherit' (follow ~/.codex/config.toml), 'standard' (1x quota), 'fast' (~2x speed), or 'ultrafast' (fastest tier on Astra/Sol models).",
                 },
                 "worktree": {
                     "type": "boolean",
@@ -3608,6 +3804,15 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional model override (inherits prior turn's model when omitted).",
                 },
+                "fast": {
+                    "type": "boolean",
+                    "description": "Optional speed shorthand: true forces Fast mode (~2x speed); false forces Standard speed (1x quota).",
+                },
+                "speed": {
+                    "type": "string",
+                    "enum": list(VALID_SPEEDS),
+                    "description": "Optional speed tier override ('inherit', 'standard', 'fast', 'ultrafast').",
+                },
                 "images": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -3688,6 +3893,15 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
+                },
+                "fast": {
+                    "type": "boolean",
+                    "description": "Optional speed shorthand: true forces Fast mode (~2x speed); false forces Standard speed (1x quota).",
+                },
+                "speed": {
+                    "type": "string",
+                    "enum": list(VALID_SPEEDS),
+                    "description": "Optional speed tier override ('inherit', 'standard', 'fast', 'ultrafast').",
                 },
                 "ephemeral": {
                     "type": "boolean",
@@ -3890,6 +4104,10 @@ TOOLS: List[Dict[str, Any]] = [
                 "default_model": {
                     "type": "string",
                 },
+                "default_speed": {
+                    "type": "string",
+                    "enum": list(VALID_SPEEDS),
+                },
             },
         },
         "_meta": {
@@ -4001,6 +4219,7 @@ def execute_tool_payload(params: Dict[str, Any], wait_ctx: Optional[RequestWaitC
             "worktree",
             "effort",
             "model",
+            "speed",
             "sandbox",
             "started_at",
             "elapsed_seconds",

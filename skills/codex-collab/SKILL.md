@@ -12,7 +12,7 @@ description: >-
 
 # Codex Collaboration SOP (Gemini Orchestrator -> GPT Specialist)
 
-This plugin (**Co [27] — Codex Collab**) connects Antigravity (Gemini) to the local OpenAI Codex CLI (`codex`) through a zero-dependency **Hardened Hybrid Sync/Async MCP Bridge** (`codex_collab`, `v1.8.0`) with an interactive **Co** Session Timeline console in the Left Sidebar and Side Pane organized natively by Antigravity **Projects** and standalone **Conversations**.
+This plugin (**Co [27] — Codex Collab**) connects Antigravity (Gemini) to the local OpenAI Codex CLI (`codex`) through a zero-dependency **Hardened Hybrid Sync/Async MCP Bridge** (`codex_collab`, `v1.9.0`) with an interactive **Co** Session Timeline console in the Left Sidebar and Side Pane organized natively by Antigravity **Projects** and standalone **Conversations**.
 
 ## 1. Available MCP Tools
 
@@ -61,9 +61,11 @@ If relevant diagrams, plots, or screenshots exist on disk, attach them via `imag
 
 ---
 
-## 3. Model & Effort Routing Policy (`CODEX_DEFAULT_MODEL` + `max` / `ultra`)
+## 3. Model, Effort & Speed Routing Policy (`CODEX_DEFAULT_MODEL` + `max` / `ultra` + `fast` / `speed`)
 
-The bridge hot-reads **`CODEX_DEFAULT_MODEL`** (default `gpt-6.2-astra`) and **`CODEX_DEFAULT_EFFORT`** (default `max`) from `mcp_config.json` / `.env` on every invocation. **Omit `model` by default** so user config changes take effect immediately without restarting MCP, and choose between **`max`** and **`ultra`** intentionally:
+The bridge hot-reads **`CODEX_DEFAULT_MODEL`** (default `gpt-6.2-astra`), **`CODEX_DEFAULT_EFFORT`** (default `max`), and **`CODEX_DEFAULT_SPEED`** (default `inherit` -> follows `~/.codex/config.toml` `service_tier`) from `.env` / `ui_prefs.json` / `mcp_config.json` on every invocation. **Omit `model` and `fast`/`speed` by default** so user config and **Co** topbar toggles take effect immediately without restarting MCP:
+- Pass **`fast=true`** (`-c 'service_tier="priority"'`, ~2x speed) or **`speed="ultrafast"`** (`-c 'service_tier="ultrafast"'`, on Astra/Sol models) when the user explicitly requests Fast / Ultrafast execution;
+- Pass **`fast=false`** (`-c 'service_tier="default"'`, 1x standard quota) when the user asks to conserve usage quota on non-urgent background runs.
 
 | Task Archetype | Tool & Sandbox | `model` | `effort` | `wait_seconds` |
 | :--- | :--- | :--- | :--- | :--- |

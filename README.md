@@ -5,7 +5,7 @@
 </p>
 
 > **Co [27]: Your independent second-opinion reasoning partner in Google Antigravity.**  
-> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **OpenAI Codex (GPT)** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a minimalist **Left Sidebar** & **Side Pane** Session Timeline Reader organized natively by Antigravity **Projects** and **Conversations** (`v1.8.0`).
+> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **OpenAI Codex (GPT)** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a minimalist **Left Sidebar** & **Side Pane** Session Timeline Reader organized natively by Antigravity **Projects** and **Conversations** (`v1.9.0`).
 
 ---
 
@@ -17,7 +17,7 @@
 4. **Session Timeline Reader (`Co` Left Sidebar & Side Pane MCP App)**:
    - Appears directly under **Plugins -> `Co`** in the Antigravity **Left Sidebar** (`global` entrypoint) and in the conversation **Side Pane** (`aux_pane` entrypoint), adhering to the open `io.modelcontextprotocol/ui` specification;
    - **Native Antigravity `Projects` vs `Conversations` Hierarchy**: Every Codex session binds deterministically to its owning Antigravity **Project** or standalone (`outside-of-project`) **Conversation** via `conversation_id` (`O(1)` at spawn, with read-only SQLite + earliest-appearance transcript resolution for legacy runs), organized into a two-section collapsible tree (**`PROJECTS`** and **`CONVERSATIONS`**) with origin chat subtitles and header breadcrumbs;
-   - Automatically groups multi-turn `codex_run` + `codex_reply` chains (`Turn 1 -> Turn 2 -> Turn 3`) into continuous conversation timelines with clean human-extracted titles (zero raw UUIDs or boilerplate headers), GFM Markdown rendering (`marked`) with clickable local file chips and `PROVEN` / `STATIC` pills, collapsible prompt & tool-check disclosures, instant `max` / `ultra` toggle, and `+ New` background session launcher with an Antigravity Project quick-picker.
+   - Automatically groups multi-turn `codex_run` + `codex_reply` chains (`Turn 1 -> Turn 2 -> Turn 3`) into continuous conversation timelines with clean human-extracted titles (zero raw UUIDs or boilerplate headers), GFM Markdown rendering (`marked`) with clickable local file chips and `PROVEN` / `STATIC` pills, collapsible prompt & tool-check disclosures, instant `max` / `ultra` and **`⚡ Fast` / `Standard`** (`service_tier`) topbar toggles, and `+ New` background session launcher with an Antigravity Project quick-picker.
 5. **Production-Hardened State & Security**:
    - Strict `0700` directory / `0600` file permissions and confined `job_id` path resolution under `~/.gemini/codex-collab-jobs/`;
    - Cross-process `fcntl.flock` locking with a monotonic state machine (`starting` -> `running` -> terminal) and read-only status snapshots;
@@ -101,6 +101,7 @@ git -C ~/.gemini/config/plugins/codex-collab pull
 The bridge dynamically re-reads settings on every tool call (no MCP restart required), with precedence `.env` (`~/.gemini/codex-collab.env`) > `Co` UI Console preferences (`~/.gemini/codex-collab-jobs/ui_prefs.json`) > `mcp_config.json`:
 - `CODEX_DEFAULT_MODEL`: Default Codex model slug (currently `gpt-6.2-astra`; update this single line when newer flagship models ship).
 - `CODEX_DEFAULT_EFFORT`: Default reasoning depth (`low` | `medium` | `high` | `xhigh` | `max` | `ultra`; default `max`).
+- `CODEX_DEFAULT_SPEED` *(optional)*: Default speed tier (`inherit` | `standard` | `fast` | `ultrafast`; default `inherit`, which automatically detects and follows `service_tier` in `~/.codex/config.toml` and can be toggled live in the **Co** topbar).
 - `CODEX_MAX_JOBS`: Rolling number of **completed** job directories retained under `~/.gemini/codex-collab-jobs/` (default `100`).
 - `CODEX_BIN` *(optional)*: Explicit path to `codex` if installed in a non-standard location.
 
@@ -123,9 +124,9 @@ EOF
 
 | Tool | Purpose | Key Behavior |
 | :--- | :--- | :--- |
-| `codex_run` | Start a new task (`codex exec`) | Defaults to `read-only` + hot-reloaded model/effort; supports `worktree=true`, multimodal `images`, `output_schema`, `request_id` idempotency, and `wait_seconds=0` async launch. |
-| `codex_reply` | Multi-turn follow-up (`codex exec resume`) | Resumes `thread_id` while preserving its recorded directory / managed worktree; serializes concurrent replies and tracks `turn_index` in `threads.json`. |
-| `codex_review` | Adversarial read-only code review | Strict argument allowlist; supports `uncommitted`, `base` (`git merge-base` parity), `commit`, or `custom` scopes plus custom focus prompts; defaults to `ephemeral=true`. |
+| `codex_run` | Start a new task (`codex exec`) | Defaults to `read-only` + hot-reloaded model/effort/speed; supports `fast=true/false` (`speed='standard'\|'fast'\|'ultrafast'`), `worktree=true`, multimodal `images`, `output_schema`, `request_id` idempotency, and `wait_seconds=0` async launch. |
+| `codex_reply` | Multi-turn follow-up (`codex exec resume`) | Resumes `thread_id` while preserving its recorded directory / managed worktree / speed tier; serializes concurrent replies and tracks `turn_index` in `threads.json`. |
+| `codex_review` | Adversarial read-only code review | Strict argument allowlist; supports `uncommitted`, `base` (`git merge-base` parity), `commit`, or `custom` scopes plus `fast`/`speed` and custom focus prompts; defaults to `ephemeral=true`. |
 | `codex_wait` | Wait on a background job | Monotonic timeout budget (up to `150s` per call) with early wakeup on MCP `notifications/cancelled`. |
 | `codex_status` | Inspect progress or list jobs | Read-only live JSONL event summary for a `job_id`, or fast metadata listing when `job_id` is omitted. |
 | `codex_cancel` | Cancel a running job | Idempotent no-op on finished jobs; verified process-group `SIGTERM` -> `SIGKILL` termination on active jobs. |
@@ -169,7 +170,7 @@ Following the **`Builder != Referee`** principle (cross-model-family independent
 
 ```text
 codex-collab/
-├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v1.8.0)
+├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v1.9.0)
 ├── mcp_config.json                             # MCP server & live model/effort defaults
 ├── assets/
 │   └── logo.svg                                # Periodic Table [27 Co] vector icon (light & dark themes)

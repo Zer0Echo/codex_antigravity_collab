@@ -6,8 +6,15 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { Marked } from "marked";
 
-const APP_VERSION = "1.8.0";
+const APP_VERSION = "1.9.0";
 const EFFORT_CHOICES = ["max", "ultra", "xhigh", "high", "medium", "low"];
+
+function formatSpeedLabel(sp) {
+  if (sp === "ultrafast") return "Ultrafast";
+  if (sp === "fast") return "Fast";
+  if (sp === "standard") return "Standard";
+  return "";
+}
 
 const state = {
   connected: false,
@@ -16,6 +23,9 @@ const state = {
     codex_version: "",
     default_model: "gpt-6.2-astra",
     default_effort: "max",
+    default_speed: "inherit",
+    codex_config_speed: "standard",
+    effective_speed: "standard",
   },
   inventory: {
     total_sessions: 0,
@@ -283,6 +293,7 @@ function ingestDashboardPayload(payload, opts = {}) {
           "project",
           "pretty_cwd",
           "cwd",
+          "speed",
         ]) {
           if (s[field] !== undefined) cachedDet[field] = s[field];
         }
@@ -447,8 +458,9 @@ async function handleSetDefaults(updates) {
       showToast(data?.error || "Could not save setting", "err");
     } else {
       if (data?.engine) state.engine = { ...state.engine, ...data.engine };
+      const speedNote = formatSpeedLabel(state.engine.effective_speed) || "Standard";
       showToast(
-        `Default set to ${state.engine.default_model} · ${state.engine.default_effort}`,
+        `Defaults: ${state.engine.default_model} · ${state.engine.default_effort} · ${speedNote}`,
         "ok"
       );
       renderTopbar();
@@ -462,6 +474,8 @@ async function handleLaunchTask(formValues) {
   if (!state.connected) return;
   try {
     let res;
+    const explicitSpeed =
+      formValues.speed && formValues.speed !== "default_pref" ? formValues.speed : undefined;
     if (formValues.kind === "review") {
       const args = {
         cwd: formValues.cwd,
@@ -470,22 +484,25 @@ async function handleLaunchTask(formValues) {
         ephemeral: true,
         wait_seconds: 0,
       };
+      if (explicitSpeed) args.speed = explicitSpeed;
       if (formValues.scope === "base" && formValues.base_branch) {
         args.base_branch = formValues.base_branch;
       }
       if (formValues.prompt) args.prompt = formValues.prompt;
       res = await app.callServerTool({ name: "codex_review", arguments: args });
     } else {
+      const runArgs = {
+        cwd: formValues.cwd || undefined,
+        prompt: formValues.prompt,
+        sandbox: "read-only",
+        effort: formValues.effort,
+        ephemeral: false,
+        wait_seconds: 0,
+      };
+      if (explicitSpeed) runArgs.speed = explicitSpeed;
       res = await app.callServerTool({
         name: "codex_run",
-        arguments: {
-          cwd: formValues.cwd || undefined,
-          prompt: formValues.prompt,
-          sandbox: "read-only",
-          effort: formValues.effort,
-          ephemeral: false,
-          wait_seconds: 0,
-        },
+        arguments: runArgs,
       });
     }
     const data = parseToolPayload(res);
@@ -654,6 +671,17 @@ function buildTopbarHtml() {
   const primaryEfforts = ["max", "ultra"];
   if (!primaryEfforts.includes(curEffort)) primaryEfforts.push(curEffort);
 
+  const effSpeed = state.engine.effective_speed || "standard";
+  const defSpeed = state.engine.default_speed || "inherit";
+  const cfgSpeed = state.engine.codex_config_speed || "standard";
+  const isFastOn = effSpeed === "fast" || effSpeed === "ultrafast";
+  const speedBtnLabel =
+    effSpeed === "ultrafast" ? "⚡ Ultrafast" : effSpeed === "fast" ? "⚡ Fast" : "Standard";
+  const speedTooltip =
+    defSpeed === "inherit"
+      ? `Speed: Auto (~/.codex/config.toml: ${formatSpeedLabel(cfgSpeed) || "Standard"}) — click to toggle`
+      : `Speed: ${formatSpeedLabel(effSpeed)} — click to toggle Fast / Standard`;
+
   return `
     <div class="top-left">
       <div class="co-badge" aria-hidden="true">
@@ -680,7 +708,16 @@ function buildTopbarHtml() {
           .join("")}
       </div>
 
-      <button type="button" class="quiet-pill" id="btn-edit-model" title="Change default model">
+      <button
+        type="button"
+        class="speed-pill ${isFastOn ? "speed-pill-active" : ""}"
+        id="btn-toggle-fast"
+        title="${escapeHtml(speedTooltip)}"
+      >
+        ${escapeHtml(speedBtnLabel)}
+      </button>
+
+      <button type="button" class="quiet-pill" id="btn-edit-model" title="Change default model & speed tier">
         ${escapeHtml(state.engine.default_model || "gpt-6.2-astra")}
       </button>
 
@@ -882,9 +919,11 @@ function buildTurnHtml(turn, idx, totalTurns) {
         <div class="live-box-head">
           <div class="live-box-title">
             <span class="live-dot"></span>
-            <span>Thinking (${escapeHtml(turn.effort || "max")}) · ${formatDuration(
-      turn.elapsed_seconds
-    )}</span>
+            <span>Thinking (${escapeHtml(turn.effort || "max")}${
+      turn.speed === "fast" || turn.speed === "ultrafast"
+        ? ` · ⚡ ${escapeHtml(formatSpeedLabel(turn.speed))}`
+        : ""
+    }) · ${formatDuration(turn.elapsed_seconds)}</span>
           </div>
           <button type="button" class="stop-btn" data-cancel-job="${escapeHtml(jid)}">Stop</button>
         </div>
@@ -971,6 +1010,13 @@ function buildTurnHtml(turn, idx, totalTurns) {
             <div class="question-meta">
               <span class="turn-pill">${escapeHtml(turnHeading)}</span>
               <span class="subtle-meta">${escapeHtml(turn.effort || "max")}</span>
+              ${
+                turn.speed
+                  ? `<span class="subtle-meta">· ${
+                      turn.speed === "fast" || turn.speed === "ultrafast" ? "⚡ " : ""
+                    }${escapeHtml(formatSpeedLabel(turn.speed))}</span>`
+                  : ""
+              }
               ${
                 turn.started_at
                   ? `<span class="subtle-meta">· ${escapeHtml(
@@ -1115,6 +1161,19 @@ function buildReaderHtml() {
               <span class="subtle-meta">${escapeHtml(
                 summary.model || turns[turns.length - 1]?.model || state.engine.default_model
               )}</span>
+              ${
+                summary.speed || turns[turns.length - 1]?.speed
+                  ? `<span class="subtle-meta">·</span><span class="subtle-meta">${
+                      ["fast", "ultrafast"].includes(
+                        summary.speed || turns[turns.length - 1]?.speed
+                      )
+                        ? "⚡ "
+                        : ""
+                    }${escapeHtml(
+                      formatSpeedLabel(summary.speed || turns[turns.length - 1]?.speed)
+                    )}</span>`
+                  : ""
+              }
               <span class="subtle-meta">·</span>
               <span class="subtle-meta">${formatDuration(totalElapsed)}</span>
             </div>
@@ -1212,12 +1271,12 @@ function buildModalsHtml() {
             <button type="button" class="link-btn" id="btn-close-modal">Close</button>
           </div>
           <div class="modal-body">
-            <div class="field-row">
+            <div class="field-row field-row-3">
               <label class="field">
                 <span>Type</span>
                 <select name="kind" id="launch-kind">
-                  <option value="run">Reasoning / Audit Session</option>
-                  <option value="review">Git Diff Code Review</option>
+                  <option value="run">Reasoning / Audit</option>
+                  <option value="review">Git Diff Review</option>
                 </select>
               </label>
               <label class="field">
@@ -1229,6 +1288,17 @@ function buildModalsHtml() {
                         ef === state.engine.default_effort ? "selected" : ""
                       }>${ef}</option>`
                   ).join("")}
+                </select>
+              </label>
+              <label class="field">
+                <span>Speed</span>
+                <select name="speed">
+                  <option value="default_pref" selected>Default (${escapeHtml(
+                    formatSpeedLabel(state.engine.effective_speed) || "Standard"
+                  )})</option>
+                  <option value="fast">⚡ Fast (~2x)</option>
+                  <option value="standard">Standard (1x)</option>
+                  <option value="ultrafast">⚡ Ultrafast</option>
                 </select>
               </label>
             </div>
@@ -1291,19 +1361,38 @@ function buildModalsHtml() {
   }
 
   if (state.modelModalOpen) {
+    const curDefSpeed = state.engine.default_speed || "inherit";
+    const cfgLabel = formatSpeedLabel(state.engine.codex_config_speed) || "Standard";
     html += `
       <div class="modal-mask">
         <form class="modal-dialog modal-narrow" id="form-model">
           <div class="modal-bar">
-            <h3>Default Model</h3>
+            <h3>Model &amp; Speed Defaults</h3>
             <button type="button" class="link-btn" id="btn-close-modal">Close</button>
           </div>
           <div class="modal-body">
             <label class="field">
-              <span>Model Name</span>
+              <span>Default Model</span>
               <input type="text" name="default_model" value="${escapeHtml(
                 state.engine.default_model || ""
               )}" placeholder="gpt-6.2-astra" required />
+            </label>
+            <label class="field">
+              <span>Default Speed Tier</span>
+              <select name="default_speed">
+                <option value="inherit" ${
+                  curDefSpeed === "inherit" ? "selected" : ""
+                }>Auto — follow config.toml (${escapeHtml(cfgLabel)})</option>
+                <option value="fast" ${
+                  curDefSpeed === "fast" ? "selected" : ""
+                }>⚡ Fast (~2x speed)</option>
+                <option value="standard" ${
+                  curDefSpeed === "standard" ? "selected" : ""
+                }>Standard (1x quota)</option>
+                <option value="ultrafast" ${
+                  curDefSpeed === "ultrafast" ? "selected" : ""
+                }>⚡ Ultrafast (Astra / Sol)</option>
+              </select>
             </label>
           </div>
           <div class="modal-foot">
@@ -1402,6 +1491,19 @@ function wireEvents() {
 
     if (target.dataset.setEffort) {
       await handleSetDefaults({ default_effort: target.dataset.setEffort });
+      return;
+    }
+
+    if (target.id === "btn-toggle-fast") {
+      const effSpeed = state.engine.effective_speed || "standard";
+      const cfgSpeed = state.engine.codex_config_speed || "standard";
+      const nextSpeed =
+        effSpeed === "fast" || effSpeed === "ultrafast"
+          ? "standard"
+          : cfgSpeed === "fast"
+          ? "inherit"
+          : "fast";
+      await handleSetDefaults({ default_speed: nextSpeed });
       return;
     }
 
@@ -1604,6 +1706,7 @@ function wireEvents() {
         kind,
         cwd: String(fd.get("cwd") || "").trim(),
         effort: String(fd.get("effort") || state.engine.default_effort),
+        speed: String(fd.get("speed") || "default_pref"),
         scope: String(fd.get("scope") || "uncommitted"),
         base_branch: String(fd.get("base_branch") || "main").trim(),
         prompt,
@@ -1615,9 +1718,12 @@ function wireEvents() {
       e.preventDefault();
       const fd = new FormData(e.target);
       const model = String(fd.get("default_model") || "").trim();
+      const speed = String(fd.get("default_speed") || "inherit").trim();
       state.modelModalOpen = false;
       renderModals();
-      await handleSetDefaults({ default_model: model });
+      const updates = { default_speed: speed };
+      if (model) updates.default_model = model;
+      await handleSetDefaults(updates);
     }
   });
 }
