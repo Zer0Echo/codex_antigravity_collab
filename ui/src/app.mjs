@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { Marked } from "marked";
 
-const APP_VERSION = "2.0.0";
+const APP_VERSION = "2.0.1";
 const EFFORT_CHOICES = [
   "max",
   "ultra",
@@ -227,10 +227,10 @@ function shortenFileLabel(label, hrefPath) {
 
 function splitFileAndLine(rawHref) {
   const withoutScheme = String(rawHref || "").replace(/^file:\/\//, "");
-  // Handle /abs/path.py:123 or /abs/path.py#L123
+  // Handle /abs/path.py:123, /abs/Makefile:40, /abs/app.mjs:12:4, or /abs/path.py#L123
   const hashIdx = withoutScheme.indexOf("#");
   const preHash = hashIdx >= 0 ? withoutScheme.slice(0, hashIdx) : withoutScheme;
-  const lineMatch = preHash.match(/^(.*\.[A-Za-z0-9_-]+):(\d+(?:-\d+)?)$/);
+  const lineMatch = preHash.match(/^(\/[^:]+):(\d+(?:-\d+)?(?::\d+)?)$/);
   if (lineMatch) {
     return { cleanPath: lineMatch[1], lineSuffix: `:${lineMatch[2]}` };
   }
@@ -241,17 +241,523 @@ function splitFileAndLine(rawHref) {
   };
 }
 
-// Configure XSS-safe GFM Markdown parser
+// ---------------------------------------------------------------------------
+// Lightweight Zero-Dependency LaTeX Math & GFM <details> Extensions for Marked
+// ---------------------------------------------------------------------------
+
+const TEX_SYMBOLS = {
+  alpha: "α", beta: "β", gamma: "γ", delta: "δ", epsilon: "ϵ", varepsilon: "ε",
+  zeta: "ζ", eta: "η", theta: "θ", vartheta: "ϑ", iota: "ι", kappa: "κ",
+  lambda: "λ", mu: "μ", nu: "ν", xi: "ξ", pi: "π", rho: "ρ", varrho: "ϱ",
+  sigma: "σ", varsigma: "ς", tau: "τ", upsilon: "υ", phi: "ϕ", varphi: "φ",
+  chi: "χ", psi: "ψ", omega: "ω",
+  Gamma: "Γ", Delta: "Δ", Theta: "Θ", Lambda: "Λ", Xi: "Ξ", Pi: "Π",
+  Sigma: "Σ", Upsilon: "Υ", Phi: "Φ", Psi: "Ψ", Omega: "Ω",
+  le: "≤", leq: "≤", ge: "≥", geq: "≥", ne: "≠", neq: "≠",
+  approx: "≈", equiv: "≡", sim: "∼", simeq: "≃", cong: "≅", propto: "∝",
+  ll: "≪", gg: "≫", prec: "≺", preceq: "≼", succ: "≻", succeq: "≽",
+  in: "∈", notin: "∉", ni: "∋",
+  subset: "⊂", subseteq: "⊆", nsubseteq: "⊈", supset: "⊃", supseteq: "⊇",
+  setminus: "∖", cup: "∪", cap: "∩", sqcup: "⊔", sqcap: "⊓",
+  oplus: "⊕", ominus: "⊖", otimes: "⊗", odot: "⊙",
+  emptyset: "∅", varnothing: "∅",
+  forall: "∀", exists: "∃", nexists: "∄", neg: "¬", lnot: "¬",
+  land: "∧", wedge: "∧", lor: "∨", vee: "∨", top: "⊤", bot: "⊥",
+  models: "⊨", vdash: "⊢", dashv: "⊣",
+  to: "→", rightarrow: "→", leftarrow: "←", gets: "←", leftrightarrow: "↔",
+  Rightarrow: "⇒", implies: "⟹", Leftarrow: "⇐", impliedby: "⟸",
+  Leftrightarrow: "⇔", iff: "⟺", mapsto: "↦", longmapsto: "⟼",
+  uparrow: "↑", downarrow: "↓", nearrow: "↗", searrow: "↘",
+  times: "×", cdot: "·", ast: "∗", star: "⋆", circ: "∘", bullet: "•",
+  pm: "±", mp: "∓", div: "÷",
+  sum: "∑", prod: "∏", coprod: "∐", int: "∫", oint: "∮",
+  bigcup: "⋃", bigcap: "⋂", bigoplus: "⨁", bigotimes: "⊗",
+  dots: "…", ldots: "…", cdots: "⋯", vdots: "⋮", ddots: "⋱",
+  infty: "∞", partial: "∂", nabla: "∇", ell: "ℓ", hbar: "ℏ", aleph: "ℵ",
+  mid: "∣", nmid: "∤", parallel: "∥", perp: "⊥", angle: "∠", triangle: "△",
+  triangleq: "≜", coloneqq: "≔", eqqcolon: "≕",
+  langle: "⟨", rangle: "⟩", lceil: "⌈", rceil: "⌉", lfloor: "⌊", rfloor: "⌋",
+  checkmark: "✓", dagger: "†", ddagger: "‡",
+};
+
+const TEX_OPERATORS = new Set([
+  "min", "max", "sup", "inf", "lim", "limsup", "liminf", "arg", "argmin", "argmax",
+  "det", "dim", "ker", "hom", "deg", "Pr", "log", "ln", "lg", "exp",
+  "sin", "cos", "tan", "cot", "sec", "csc", "arcsin", "arccos", "arctan",
+  "sinh", "cosh", "tanh", "rank", "tr", "diag", "Var", "Cov", "KL", "sign",
+]);
+
+const TEX_BB_MAP = {
+  R: "ℝ", N: "ℕ", Z: "ℤ", Q: "ℚ", C: "ℂ", E: "𝔼", P: "ℙ", I: "𝕀", F: "𝔽", "1": "𝟙",
+};
+
+const TEX_SIZING_IGNORE = new Set([
+  "left", "right", "middle", "big", "Big", "bigg", "Bigg",
+  "bigl", "bigr", "Bigl", "Bigr", "biggl", "biggr", "Biggl", "Biggr",
+  "limits", "nolimits", "displaystyle", "textstyle", "scriptstyle",
+]);
+
+function readTexBraceGroup(src, idx) {
+  let i = idx;
+  while (i < src.length && (src[i] === " " || src[i] === "\t")) i += 1;
+  if (i >= src.length || src[i] !== "{") return null;
+  let depth = 1;
+  let cur = i + 1;
+  while (cur < src.length && depth > 0) {
+    if (src[cur] === "\\") {
+      cur += 2;
+      continue;
+    }
+    if (src[cur] === "{") depth += 1;
+    else if (src[cur] === "}") depth -= 1;
+    cur += 1;
+  }
+  return { content: src.slice(i + 1, Math.max(i + 1, cur - 1)), nextIdx: cur };
+}
+
+function readTexAtom(src, idx) {
+  let i = idx;
+  while (i < src.length && (src[i] === " " || src[i] === "\t")) i += 1;
+  if (i >= src.length) return { content: "", nextIdx: i };
+  if (src[i] === "{") {
+    const grp = readTexBraceGroup(src, i);
+    if (grp) return grp;
+  }
+  if (src[i] === "\\") {
+    const m = src.slice(i + 1).match(/^([A-Za-z]+|.)/);
+    if (m) {
+      const end = i + 1 + m[1].length;
+      return { content: src.slice(i, end), nextIdx: end };
+    }
+  }
+  return { content: src[i], nextIdx: i + 1 };
+}
+
+function formatTexSegment(src, isBlock = false, depth = 0) {
+  if (!src || depth > 8) return escapeHtml(src || "");
+  let out = "";
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\\") {
+      const next = src[i + 1];
+      if (next === undefined) {
+        out += "\\";
+        i += 1;
+        continue;
+      }
+      if ("{}%_#$&".includes(next)) {
+        out += escapeHtml(next);
+        i += 2;
+        continue;
+      }
+      if (next === "|") {
+        out += "‖";
+        i += 2;
+        continue;
+      }
+      if (next === "\\") {
+        out += isBlock ? "<br />" : " ";
+        i += 2;
+        continue;
+      }
+      if (next === " " || next === "\n" || next === "\t") {
+        out += " ";
+        i += 2;
+        continue;
+      }
+      if (next === ",") {
+        out += "&thinsp;";
+        i += 2;
+        continue;
+      }
+      if (next === ";" || next === ":") {
+        out += "&ensp;";
+        i += 2;
+        continue;
+      }
+      if (next === "!") {
+        i += 2;
+        continue;
+      }
+      const cmdMatch = src.slice(i + 1).match(/^[A-Za-z]+/);
+      if (cmdMatch) {
+        const cmd = cmdMatch[0];
+        let afterCmd = i + 1 + cmd.length;
+        if (TEX_SIZING_IGNORE.has(cmd)) {
+          if ((cmd === "left" || cmd === "right" || cmd === "middle") && src[afterCmd] === ".") {
+            afterCmd += 1;
+          }
+          i = afterCmd;
+          continue;
+        }
+        if (cmd === "quad") {
+          out += "&emsp;";
+          i = afterCmd;
+          continue;
+        }
+        if (cmd === "qquad") {
+          out += "&emsp;&emsp;";
+          i = afterCmd;
+          continue;
+        }
+        if (cmd === "text" || cmd === "textrm" || cmd === "textup" || cmd === "mtext") {
+          const grp = readTexBraceGroup(src, afterCmd);
+          if (grp) {
+            out += `<span class="math-text">${escapeHtml(grp.content)}</span>`;
+            i = grp.nextIdx;
+            continue;
+          }
+        }
+        if (cmd === "texttt" || cmd === "mathtt") {
+          const grp = readTexBraceGroup(src, afterCmd);
+          if (grp) {
+            out += `<code>${escapeHtml(grp.content)}</code>`;
+            i = grp.nextIdx;
+            continue;
+          }
+        }
+        if (cmd === "mathrm" || cmd === "operatorname") {
+          const grp = readTexBraceGroup(src, afterCmd);
+          if (grp) {
+            out += `<span class="math-rm">${formatTexSegment(grp.content, false, depth + 1)}</span>`;
+            i = grp.nextIdx;
+            continue;
+          }
+        }
+        if (cmd === "mathbf" || cmd === "boldsymbol" || cmd === "bm") {
+          const grp = readTexBraceGroup(src, afterCmd);
+          if (grp) {
+            out += `<strong>${formatTexSegment(grp.content, false, depth + 1)}</strong>`;
+            i = grp.nextIdx;
+            continue;
+          }
+        }
+        if (cmd === "mathit") {
+          const grp = readTexBraceGroup(src, afterCmd);
+          if (grp) {
+            out += `<i>${formatTexSegment(grp.content, false, depth + 1)}</i>`;
+            i = grp.nextIdx;
+            continue;
+          }
+        }
+        if (cmd === "mathcal") {
+          const grp = readTexBraceGroup(src, afterCmd);
+          if (grp) {
+            out += `<span class="math-cal">${escapeHtml(grp.content)}</span>`;
+            i = grp.nextIdx;
+            continue;
+          }
+        }
+        if (cmd === "mathbb") {
+          const grp = readTexBraceGroup(src, afterCmd);
+          if (grp) {
+            const mapped = grp.content
+              .trim()
+              .split("")
+              .map((c) => TEX_BB_MAP[c] || escapeHtml(c))
+              .join("");
+            out += `<span class="math-bb">${mapped}</span>`;
+            i = grp.nextIdx;
+            continue;
+          }
+        }
+        if (cmd === "hat" || cmd === "tilde" || cmd === "bar" || cmd === "overline" || cmd === "vec" || cmd === "dot") {
+          const grp = readTexAtom(src, afterCmd);
+          const comb =
+            cmd === "hat" ? "\u0302" : cmd === "tilde" ? "\u0303" : cmd === "vec" ? "\u20D7" : cmd === "dot" ? "\u0307" : "\u0304";
+          const inner = formatTexSegment(grp.content, false, depth + 1);
+          out += cmd === "overline" ? `<span class="math-overline">${inner}</span>` : `${inner}${comb}`;
+          i = grp.nextIdx;
+          continue;
+        }
+        if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac") {
+          const num = readTexBraceGroup(src, afterCmd);
+          if (num) {
+            const den = readTexBraceGroup(src, num.nextIdx);
+            if (den) {
+              out += `<span class="math-frac"><span class="math-num">${formatTexSegment(
+                num.content,
+                false,
+                depth + 1
+              )}</span><span class="math-den">${formatTexSegment(den.content, false, depth + 1)}</span></span>`;
+              i = den.nextIdx;
+              continue;
+            }
+          }
+        }
+        if (cmd === "sqrt") {
+          const rad = readTexAtom(src, afterCmd);
+          out += `√<span class="math-rad">${formatTexSegment(rad.content, false, depth + 1)}</span>`;
+          i = rad.nextIdx;
+          continue;
+        }
+        if (TEX_SYMBOLS[cmd]) {
+          out += TEX_SYMBOLS[cmd];
+          if (src[afterCmd] === " " && /[A-Za-z]/.test(src[afterCmd + 1] || "")) {
+            afterCmd += 1;
+          }
+          i = afterCmd;
+          continue;
+        }
+        if (TEX_OPERATORS.has(cmd)) {
+          out += `<span class="math-op">${escapeHtml(cmd)}</span>`;
+          i = afterCmd;
+          continue;
+        }
+        out += `<span class="math-rm">${escapeHtml("\\" + cmd)}</span>`;
+        i = afterCmd;
+        continue;
+      }
+      out += escapeHtml(next);
+      i += 2;
+      continue;
+    }
+
+    if (ch === "{") {
+      const grp = readTexBraceGroup(src, i);
+      if (grp) {
+        out += formatTexSegment(grp.content, isBlock, depth + 1);
+        i = grp.nextIdx;
+        continue;
+      }
+    }
+
+    if (ch === "_" || ch === "^") {
+      const tag = ch === "_" ? "sub" : "sup";
+      const atom = readTexAtom(src, i + 1);
+      out += `<${tag}>${formatTexSegment(atom.content, false, depth + 1)}</${tag}>`;
+      i = atom.nextIdx;
+      continue;
+    }
+
+    if (ch === "'") {
+      out += "′";
+      i += 1;
+      continue;
+    }
+
+    if (/[A-Za-z]/.test(ch)) {
+      out += `<i>${ch}</i>`;
+      i += 1;
+      continue;
+    }
+
+    if (ch === "-") {
+      out += "−";
+      i += 1;
+      continue;
+    }
+
+    out += escapeHtml(ch);
+    i += 1;
+  }
+  return out;
+}
+
+function renderReadableTex(rawTex, isBlock = false) {
+  const clean = String(rawTex || "").trim();
+  if (!clean) return "";
+  if (/\\begin\{/.test(clean)) {
+    return isBlock
+      ? `<div class="math-block math-env" title="LaTeX"><pre><code>${escapeHtml(clean)}</code></pre></div>`
+      : `<code class="inline-code">${escapeHtml(clean)}</code>`;
+  }
+  const html = formatTexSegment(clean, isBlock, 0);
+  return isBlock
+    ? `<div class="math-block" title="${escapeHtml(clean)}">${html}</div>`
+    : `<span class="math-inline" title="${escapeHtml(clean)}">${html}</span>`;
+}
+
+function scanDetailsBlock(src) {
+  const openMatch = src.match(/^[ \t]{0,3}<details(\s+[^>\n]*)?>/i);
+  if (!openMatch) return null;
+  const attrStr = openMatch[1] || "";
+  const isOpen = /(?:^|\s)open(?:\s|=|$)/i.test(attrStr);
+  const openTagLen = openMatch[0].length;
+
+  let depth = 1;
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let cursor = openTagLen;
+  let isFullLine = false;
+
+  while (cursor < src.length) {
+    const nlIdx = src.indexOf("\n", cursor);
+    const lineEnd = nlIdx >= 0 ? nlIdx : src.length;
+    const lineText = src.slice(cursor, lineEnd);
+
+    if (isFullLine) {
+      const trimmed = lineText.replace(/^[ \t]{0,3}/, "");
+      if (!inFence) {
+        const fm = trimmed.match(/^(`{3,}|~{3,})/);
+        if (fm && !(fm[1][0] === "`" && trimmed.slice(fm[1].length).includes("`"))) {
+          inFence = true;
+          fenceChar = fm[1][0];
+          fenceLen = fm[1].length;
+          cursor = nlIdx >= 0 ? nlIdx + 1 : src.length;
+          continue;
+        }
+      } else {
+        const closeRe = new RegExp(`^${fenceChar}{${fenceLen},}[ \\t]*\\r?$`);
+        if (closeRe.test(trimmed)) {
+          inFence = false;
+          cursor = nlIdx >= 0 ? nlIdx + 1 : src.length;
+          continue;
+        }
+      }
+    }
+
+    if (!inFence) {
+      const masked = lineText.replace(/`+[^`]*`+/g, (m) => " ".repeat(m.length));
+      const tagRe = /<\/?details(?:\s[^>]*)?>/gi;
+      let m;
+      while ((m = tagRe.exec(masked)) !== null) {
+        if (m[0].startsWith("</")) depth -= 1;
+        else depth += 1;
+        if (depth === 0) {
+          const innerEnd = cursor + m.index;
+          let rawEnd = cursor + m.index + m[0].length;
+          const eolMatch = src.slice(rawEnd).match(/^[ \t]*\r?\n/);
+          if (eolMatch) rawEnd += eolMatch[0].length;
+          return {
+            raw: src.slice(0, rawEnd),
+            inner: src.slice(openTagLen, innerEnd),
+            isOpen,
+          };
+        }
+      }
+    }
+
+    cursor = nlIdx >= 0 ? nlIdx + 1 : src.length;
+    isFullLine = true;
+  }
+
+  // Unclosed <details> (e.g. live streaming or truncated output) -> auto-close cleanly
+  return {
+    raw: src,
+    inner: src.slice(openTagLen),
+    isOpen,
+  };
+}
+
+let _mdDetailsRecursion = 0;
+
+// Configure XSS-safe GFM Markdown parser with <details> & LaTeX math support
 const mdParser = new Marked({
   gfm: true,
   breaks: false,
 });
 
 mdParser.use({
+  extensions: [
+    {
+      name: "detailsBlock",
+      level: "block",
+      start(src) {
+        const m = src.match(/(?:^|\n)[ \t]{0,3}<details(?:\s|>)/i);
+        return m ? (m.index === 0 ? 0 : m.index + 1) : undefined;
+      },
+      tokenizer(src) {
+        const scanned = scanDetailsBlock(src);
+        if (!scanned) return undefined;
+        const sumMatch = scanned.inner.match(/^\s*<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary\s*>/i);
+        const summaryText = sumMatch ? sumMatch[1].trim() : "Details";
+        const bodyText = (sumMatch ? scanned.inner.slice(sumMatch[0].length) : scanned.inner).trim();
+        return {
+          type: "detailsBlock",
+          raw: scanned.raw,
+          isOpen: scanned.isOpen,
+          summaryText,
+          bodyText,
+        };
+      },
+      renderer(token) {
+        const sumHtml = token.summaryText ? mdParser.parseInline(token.summaryText) : "Details";
+        let bodyHtml = "";
+        if (token.bodyText) {
+          if (_mdDetailsRecursion < 6) {
+            _mdDetailsRecursion += 1;
+            try {
+              bodyHtml = mdParser.parse(token.bodyText);
+            } finally {
+              _mdDetailsRecursion -= 1;
+            }
+          } else {
+            bodyHtml = `<pre>${escapeHtml(token.bodyText)}</pre>`;
+          }
+        }
+        return `<details class="md-details"${
+          token.isOpen ? " open" : ""
+        }><summary class="md-summary">${sumHtml}</summary>${
+          bodyHtml ? `<div class="md-details-body">${bodyHtml}</div>` : ""
+        }</details>`;
+      },
+    },
+    {
+      name: "mathBlock",
+      level: "block",
+      start(src) {
+        const m = src.match(/(?:^|\n)[ \t]{0,3}(?:\$\$|\\\[)/);
+        return m ? (m.index === 0 ? 0 : m.index + 1) : undefined;
+      },
+      tokenizer(src) {
+        const mBracket = src.match(/^[ \t]{0,3}\\\[([\s\S]+?)\\\][ \t]*(?:\r?\n|$)/);
+        if (mBracket) {
+          return { type: "mathBlock", raw: mBracket[0], tex: mBracket[1] };
+        }
+        const mDollar = src.match(/^[ \t]{0,3}\$\$\s*([\s\S]+?)\s*\$\$[ \t]*(?:\r?\n|$)/);
+        if (mDollar) {
+          return { type: "mathBlock", raw: mDollar[0], tex: mDollar[1] };
+        }
+        return undefined;
+      },
+      renderer(token) {
+        return renderReadableTex(token.tex, true);
+      },
+    },
+    {
+      name: "mathInline",
+      level: "inline",
+      start(src) {
+        const idxParen = src.indexOf("\\(");
+        const idxDollar = src.indexOf("$");
+        if (idxParen < 0) return idxDollar >= 0 ? idxDollar : undefined;
+        if (idxDollar < 0) return idxParen;
+        return Math.min(idxParen, idxDollar);
+      },
+      tokenizer(src) {
+        const mParen = src.match(/^\\\(([\s\S]+?)\\\)/);
+        if (mParen) {
+          return { type: "mathInline", raw: mParen[0], tex: mParen[1] };
+        }
+        const mDouble = src.match(/^\$\$([^\n$]+?)\$\$/);
+        if (mDouble) {
+          return { type: "mathInline", raw: mDouble[0], tex: mDouble[1] };
+        }
+        const mSingle = src.match(/^\$(?![\s0-9$])([^\n$`]+?)(?<![\s\\])\$(?![0-9A-Za-z$])/);
+        if (mSingle) {
+          const inner = mSingle[1];
+          if (/^[A-Za-z]$/.test(inner) || /[\\_^={}<>]/.test(inner)) {
+            return { type: "mathInline", raw: mSingle[0], tex: inner };
+          }
+        }
+        return undefined;
+      },
+      renderer(token) {
+        return renderReadableTex(token.tex, false);
+      },
+    },
+  ],
   renderer: {
-    // Escape raw HTML blocks & inline HTML so untrusted tags never create DOM elements
+    // Allow inert <br /> line breaks (common in GFM tables) and HTML comments; escape all untrusted HTML tags
     html(token) {
-      return escapeHtml(typeof token === "string" ? token : token.text || "");
+      const raw = typeof token === "string" ? token : token.text || "";
+      const trimmed = raw.trim();
+      if (/^<br\s*\/?>$/i.test(trimmed)) return "<br />";
+      if (/^<!--[\s\S]*?-->$/.test(trimmed)) return "";
+      return escapeHtml(raw);
     },
     text(token) {
       if (token.tokens) {

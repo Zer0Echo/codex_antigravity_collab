@@ -5,7 +5,7 @@
 </p>
 
 > **Co [27]: Your independent second-opinion reasoning partner in Google Antigravity.**  
-> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **Codex CLI** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a minimalist **Left Sidebar** & **Side Pane** Session Timeline Reader, native Antigravity **Projects** vs **Conversations** hierarchy, and a full **Provider & Runtime Settings Page (`⚙`)** supporting both ChatGPT subscriptions and custom API / local endpoints (**DeepSeek**, **OpenRouter**, **OpenAI API**, **Ollama**, **LM Studio**, and custom `/responses` gateways) (`v2.0.0`).
+> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **Codex CLI** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a minimalist **Left Sidebar** & **Side Pane** Session Timeline Reader, native Antigravity **Projects** vs **Conversations** hierarchy, and a full **Provider & Runtime Settings Page (`⚙`)** supporting both ChatGPT subscriptions and custom API / local endpoints (**DeepSeek**, **OpenRouter**, **OpenAI API**, **Ollama**, **LM Studio**, and custom `/responses` gateways) (`v2.0.1`).
 
 ---
 
@@ -183,7 +183,7 @@ Following the **`Builder != Referee`** principle (cross-model-family independent
 
 ```text
 codex-collab/
-├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v2.0.0)
+├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v2.0.1)
 ├── mcp_config.json                             # MCP server & live model/effort defaults
 ├── assets/
 │   └── logo.svg                                # Periodic Table [27 Co] vector icon (light & dark themes)

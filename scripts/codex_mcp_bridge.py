@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 SERVER_NAME = "codex-collab-bridge"
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.0.1"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 UI_RESOURCE_URI = "ui://codex-collab/co-console.html"
 UI_RESOURCE_MIME = "text/html;profile=mcp-app"
