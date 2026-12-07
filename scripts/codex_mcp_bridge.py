@@ -22,13 +22,15 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 SERVER_NAME = "codex-collab-bridge"
-SERVER_VERSION = "1.9.0"
+SERVER_VERSION = "2.0.0"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 UI_RESOURCE_URI = "ui://codex-collab/co-console.html"
 UI_RESOURCE_MIME = "text/html;profile=mcp-app"
@@ -43,8 +45,122 @@ SUPPORTED_PROTOCOL_VERSIONS = (
 FALLBACK_PROTOCOL_VERSION = "2025-03-26"
 
 VALID_SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
-VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra")
+VALID_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 VALID_SPEEDS = ("inherit", "standard", "fast", "ultrafast")
+VALID_PROVIDERS = (
+    "codex_login",
+    "deepseek",
+    "openrouter",
+    "openai_api",
+    "ollama",
+    "lmstudio",
+    "custom",
+)
+PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
+    "codex_login": {
+        "id": "codex_login",
+        "codex_key": "openai",
+        "label": "Codex Login",
+        "subtitle": "ChatGPT subscription or native ~/.codex auth",
+        "default_base_url": "",
+        "default_model": "gpt-6.2-astra",
+        "suggested_models": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"],
+        "default_effort": "max",
+        "requires_auth": False,
+        "supports_fast_tier": True,
+        "export_env_key": "OPENAI_API_KEY",
+        "fallback_env_keys": ("CODEX_API_KEY", "OPENAI_API_KEY"),
+    },
+    "deepseek": {
+        "id": "deepseek",
+        "codex_key": "co_deepseek",
+        "label": "DeepSeek",
+        "subtitle": "Official DeepSeek Responses API",
+        "default_base_url": "https://api.deepseek.com/v1",
+        "default_model": "deepseek-v4-pro",
+        "suggested_models": ["deepseek-v4-pro", "deepseek-flash"],
+        "default_effort": "high",
+        "requires_auth": True,
+        "supports_fast_tier": False,
+        "export_env_key": "DEEPSEEK_API_KEY",
+        "fallback_env_keys": ("DEEPSEEK_API_KEY",),
+    },
+    "openrouter": {
+        "id": "openrouter",
+        "codex_key": "co_openrouter",
+        "label": "OpenRouter",
+        "subtitle": "DeepSeek, Claude, Qwen & 200+ models via /v1/responses",
+        "default_base_url": "https://openrouter.ai/api/v1",
+        "default_model": "deepseek/deepseek-r1",
+        "suggested_models": [
+            "deepseek/deepseek-r1",
+            "deepseek/deepseek-chat-v3.1",
+            "anthropic/claude-sonnet-4.6",
+            "qwen/qwen3-coder",
+        ],
+        "default_effort": "high",
+        "requires_auth": True,
+        "supports_fast_tier": False,
+        "export_env_key": "OPENROUTER_API_KEY",
+        "fallback_env_keys": ("OPENROUTER_API_KEY",),
+    },
+    "openai_api": {
+        "id": "openai_api",
+        "codex_key": "co_openai_api",
+        "label": "OpenAI API",
+        "subtitle": "Pay-per-token OpenAI Platform API key",
+        "default_base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-6.2-astra",
+        "suggested_models": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol"],
+        "default_effort": "max",
+        "requires_auth": True,
+        "supports_fast_tier": True,
+        "export_env_key": "OPENAI_API_KEY",
+        "fallback_env_keys": ("CODEX_API_KEY", "OPENAI_API_KEY"),
+    },
+    "ollama": {
+        "id": "ollama",
+        "codex_key": "co_ollama",
+        "label": "Ollama",
+        "subtitle": "Local open-weights models (no subscription required)",
+        "default_base_url": "http://localhost:11434/v1",
+        "default_model": "qwen3-coder",
+        "suggested_models": ["qwen3-coder", "deepseek-r1", "qwen2.5-coder", "llama3.3"],
+        "default_effort": "none",
+        "requires_auth": False,
+        "supports_fast_tier": False,
+        "export_env_key": "OLLAMA_API_KEY",
+        "fallback_env_keys": ("OLLAMA_API_KEY",),
+    },
+    "lmstudio": {
+        "id": "lmstudio",
+        "codex_key": "co_lmstudio",
+        "label": "LM Studio",
+        "subtitle": "Local desktop model server (localhost:1234)",
+        "default_base_url": "http://localhost:1234/v1",
+        "default_model": "qwen2.5-coder-32b-instruct",
+        "suggested_models": ["qwen2.5-coder-32b-instruct", "deepseek-r1-distill-qwen-32b"],
+        "default_effort": "none",
+        "requires_auth": False,
+        "supports_fast_tier": False,
+        "export_env_key": "LMSTUDIO_API_KEY",
+        "fallback_env_keys": ("LMSTUDIO_API_KEY",),
+    },
+    "custom": {
+        "id": "custom",
+        "codex_key": "co_custom",
+        "label": "Custom URL",
+        "subtitle": "Any /v1/responses gateway (LiteLLM, vLLM, SGLang, proxy)",
+        "default_base_url": "http://localhost:8000/v1",
+        "default_model": "",
+        "suggested_models": [],
+        "default_effort": "medium",
+        "requires_auth": False,
+        "supports_fast_tier": False,
+        "export_env_key": "CUSTOM_LLM_API_KEY",
+        "fallback_env_keys": ("CUSTOM_LLM_API_KEY", "CO_CUSTOM_API_KEY"),
+    },
+}
 SPEED_ALIASES: Dict[str, str] = {
     "inherit": "inherit",
     "auto": "inherit",
@@ -78,6 +194,9 @@ KNOWN_STATE_FILES: Set[str] = {
     ".requests.json.lock",
     "ui_prefs.json",
     ".ui_prefs.json.lock",
+    "provider_secrets.json",
+    ".provider_secrets.json.lock",
+    ".provider_config.lock",
     "attribution.json",
     ".attribution.json.lock",
 }
@@ -90,6 +209,7 @@ ALLOWED_REVIEW_KEYS: Set[str] = {
     "prompt",
     "effort",
     "model",
+    "provider",
     "fast",
     "speed",
     "ephemeral",
@@ -109,7 +229,8 @@ MAX_FILE_CHANGES = 200
 
 JOB_ID_RE = re.compile(r"^[a-z]+-\d{8}-\d{6}-[0-9a-f]{6,32}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,96}$")
+MODEL_SLUG_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,128}$")
+HEADER_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 WORKTREE_PATH_RE = re.compile(r"(/[^\s\"'`]+/worktrees/[^\s\"'`]+)")
 
@@ -124,7 +245,7 @@ STATE_DIR = Path(
 STDOUT_LOCK = threading.Lock()
 JOBS_LOCK = threading.Lock()
 META_LOCK = threading.Lock()
-REGISTRY_LOCK = threading.Lock()
+REGISTRY_LOCK = threading.RLock()
 CANCELLED_REQ_LOCK = threading.Lock()
 
 RESERVED_LAUNCH_SLOTS = 0
@@ -348,7 +469,7 @@ def resolve_codex_bin(explicit_hint: Optional[str] = None) -> str:
     """Resolve `codex` CLI binary. Fails fast if an explicit setting is invalid."""
     explicit = (explicit_hint if explicit_hint is not None else os.environ.get("CODEX_BIN", "")).strip()
     if explicit:
-        expanded = os.path.expanduser(explicit)
+        expanded = str(Path(os.path.expanduser(explicit)).resolve())
         if not os.path.isfile(expanded) or not os.access(expanded, os.X_OK):
             raise ValueError(f"Configured CODEX_BIN is missing or not executable: {expanded}")
         return expanded
@@ -469,40 +590,358 @@ def get_codex_version_cached(codex_bin: str) -> str:
     return Path(codex_bin).name
 
 
-def get_live_defaults() -> Tuple[str, Optional[str], str, str, int, Dict[str, str]]:
+def _toml_quote(val: str) -> str:
+    """Safely encode a string as a TOML basic string literal with zero injection risk."""
+    return json.dumps(str(val), ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _mask_secret(raw: Optional[str]) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "••••••••"
+    prefix_len = 3
+    dash_idx = s.find("-")
+    if 1 <= dash_idx <= 5:
+        prefix_len = dash_idx + 1
+    if len(s) < prefix_len + 4 + 6:
+        return f"••••••••{s[-2:]}"
+    return f"{s[:prefix_len]}••••{s[-4:]}"
+
+
+def _validate_http_base_url(raw_url: str, *, allow_empty: bool = False) -> str:
+    u = str(raw_url or "").strip()
+    if not u:
+        if allow_empty:
+            return ""
+        raise ValueError("base_url is required for this provider")
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in u):
+        raise ValueError("base_url must not contain whitespace or control characters")
+    sp = urllib.parse.urlsplit(u)
+    if sp.username is not None or sp.password is not None or "@" in (sp.netloc or ""):
+        raise ValueError("base_url must not embed credentials; store API keys in the API Key field instead")
+    if sp.scheme not in ("http", "https"):
+        raise ValueError(f"base_url must be an http:// or https:// URL (got scheme {sp.scheme!r})")
+    if not sp.hostname:
+        raise ValueError("base_url must include a valid hostname")
+    try:
+        port = sp.port
+    except ValueError:
+        raise ValueError("base_url contains an invalid port number")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("base_url contains an out-of-range port number")
+    if sp.query or sp.fragment:
+        raise ValueError("base_url must not include query parameters or #fragments (use Query Params instead)")
+    return u.rstrip("/")
+
+
+_SECRET_KV_SUBSTRINGS: Tuple[str, ...] = (
+    "authorization",
+    "cookie",
+    "api-key",
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "private-key",
+    "private_key",
+)
+
+
+def _is_forbidden_secret_kv_key(key: str) -> bool:
+    kl = key.strip().lower()
+    if kl in ("key", "auth", "sig", "signature", "credential", "credentials"):
+        return True
+    return any(sub in kl for sub in _SECRET_KV_SUBSTRINGS)
+
+
+def _validate_kv_map(raw_map: Any, *, field_name: str, forbid_auth_header: bool = False) -> Dict[str, str]:
+    if raw_map is None or raw_map == "":
+        return {}
+    if not isinstance(raw_map, dict):
+        raise TypeError(f"{field_name} must be a JSON object mapping string keys to string values")
+    if len(raw_map) > 24:
+        raise ValueError(f"{field_name} supports at most 24 entries")
+    cleaned: Dict[str, str] = {}
+    for k, v in raw_map.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise TypeError(f"{field_name} keys and values must be strings")
+        ks = k.strip()
+        vs = v.strip()
+        if not ks:
+            continue
+        if not HEADER_KEY_RE.match(ks):
+            raise ValueError(f"Invalid key {ks!r} in {field_name}")
+        if forbid_auth_header and _is_forbidden_secret_kv_key(ks):
+            raise ValueError(
+                f"Do not place secret/credential field {ks!r} in {field_name} (which is passed via -c); "
+                "use the private API Key field instead."
+            )
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in vs) or len(vs) > 512:
+            raise ValueError(f"Invalid value for {ks!r} in {field_name}")
+        cleaned[ks] = vs
+    return cleaned
+
+
+def _resolve_provider_profile(
+    provider_id: str,
+    ui_prefs: Dict[str, Any],
+    secrets_map: Dict[str, Any],
+    dotenv: Dict[str, str],
+    srv_env: Dict[str, Any],
+) -> Dict[str, Any]:
+    pid = provider_id if provider_id in PROVIDER_PRESETS else "codex_login"
+    preset = PROVIDER_PRESETS[pid]
+    saved_all = ui_prefs.get("providers") if isinstance(ui_prefs.get("providers"), dict) else {}
+    saved = saved_all.get(pid) if isinstance(saved_all.get(pid), dict) else {}
+
+    display_name = str(saved.get("name") or preset["label"]).strip() or preset["label"]
+    base_url = (
+        ""
+        if pid == "codex_login"
+        else str(saved.get("base_url") if saved.get("base_url") is not None else preset["default_base_url"]).strip().rstrip("/")
+    )
+
+    if pid == "codex_login":
+        raw_mod = (
+            str(
+                dotenv.get("CODEX_DEFAULT_MODEL")
+                or saved.get("model")
+                or ui_prefs.get("default_model")
+                or srv_env.get("CODEX_DEFAULT_MODEL")
+                or DEFAULT_MODEL_ENV
+                or preset["default_model"]
+            ).strip()
+        )
+        raw_eff = (
+            str(
+                dotenv.get("CODEX_DEFAULT_EFFORT")
+                or saved.get("effort")
+                or ui_prefs.get("default_effort")
+                or srv_env.get("CODEX_DEFAULT_EFFORT")
+                or DEFAULT_EFFORT
+            )
+            .strip()
+            .lower()
+        )
+    else:
+        raw_mod = str(saved.get("model") if saved.get("model") is not None else preset["default_model"]).strip()
+        raw_eff = str(saved.get("effort") or preset["default_effort"]).strip().lower()
+
+    effort = raw_eff if raw_eff in VALID_EFFORTS else str(preset["default_effort"])
+    requires_auth = (
+        bool(saved["requires_auth"]) if isinstance(saved.get("requires_auth"), bool) else bool(preset["requires_auth"])
+    )
+    raw_hdrs = saved.get("http_headers") if isinstance(saved.get("http_headers"), dict) else {}
+    raw_qps = saved.get("query_params") if isinstance(saved.get("query_params"), dict) else {}
+    http_headers = {
+        str(k).strip(): str(v).strip()
+        for k, v in raw_hdrs.items()
+        if isinstance(k, str)
+        and isinstance(v, str)
+        and str(k).strip()
+        and HEADER_KEY_RE.match(str(k).strip())
+        and not _is_forbidden_secret_kv_key(str(k))
+        and not any(ord(c) < 32 or ord(c) == 127 for c in str(v))
+    }
+    query_params = {
+        str(k).strip(): str(v).strip()
+        for k, v in raw_qps.items()
+        if isinstance(k, str)
+        and isinstance(v, str)
+        and str(k).strip()
+        and HEADER_KEY_RE.match(str(k).strip())
+        and not _is_forbidden_secret_kv_key(str(k))
+        and not any(ord(c) < 32 or ord(c) == 127 for c in str(v))
+    }
+
+    saved_secret = "" if pid == "codex_login" else str(secrets_map.get(pid) or "").strip()
+    env_secret = ""
+    env_key_detected: Optional[str] = None
+    for fk in preset["fallback_env_keys"]:
+        cand = str(dotenv.get(fk) or os.environ.get(fk) or "").strip()
+        if cand:
+            env_secret = cand
+            env_key_detected = fk
+            break
+
+    effective_secret = saved_secret or env_secret
+    secret_source = "saved" if saved_secret else (f"env:{env_key_detected}" if env_secret else None)
+
+    return {
+        "provider_id": pid,
+        "codex_key": preset["codex_key"],
+        "label": preset["label"],
+        "name": display_name,
+        "subtitle": preset["subtitle"],
+        "base_url": base_url,
+        "model": raw_mod or None,
+        "suggested_models": list(preset["suggested_models"]),
+        "effort": effort,
+        "requires_auth": requires_auth,
+        "supports_fast_tier": bool(preset["supports_fast_tier"]),
+        "http_headers": dict(http_headers),
+        "query_params": dict(query_params),
+        "has_saved_key": bool(saved_secret),
+        "masked_key": _mask_secret(saved_secret) if saved_secret else (_mask_secret(env_secret) if env_secret else ""),
+        "env_key_detected": env_key_detected,
+        "secret_source": secret_source,
+        "auth_ready": True if (pid == "codex_login" or not requires_auth or bool(effective_secret)) else False,
+        "export_env_key": preset["export_env_key"],
+        "_effective_secret": effective_secret,
+    }
+
+
+def _build_toml_export_snippet(prof: Dict[str, Any]) -> str:
+    pid = prof["provider_id"]
+    if pid == "codex_login":
+        mod = prof.get("model") or "gpt-6.2-astra"
+        eff = prof.get("effort") or "max"
+        return f'# ~/.codex/config.toml (Native Codex Login)\nmodel = {_toml_quote(mod)}\nmodel_reasoning_effort = {_toml_quote(eff)}\n'
+
+    sec_id = prof.get("codex_key") or f"co_{pid}"
+    mod = prof.get("model") or "<your-model-slug>"
+    eff = prof.get("effort") or "high"
+    lines = [
+        f"# Optional ~/.codex/config.toml snippet for {prof['name']}",
+        "# (Co already injects this dynamically at runtime without modifying your global config.toml)",
+        f"model = {_toml_quote(mod)}",
+        f"model_provider = {_toml_quote(sec_id)}",
+        f"model_reasoning_effort = {_toml_quote(eff)}",
+        "",
+        f"[model_providers.{sec_id}]",
+        f"name = {_toml_quote(prof['name'])}",
+        f"base_url = {_toml_quote(prof['base_url'])}",
+        'wire_api = "responses"',
+    ]
+    if prof.get("requires_auth") or prof.get("has_saved_key") or prof.get("env_key_detected"):
+        lines.append(f"env_key = {_toml_quote(prof['export_env_key'])}")
+    else:
+        lines.append("requires_openai_auth = false")
+    if prof.get("http_headers"):
+        hdr_pairs = ", ".join(f"{_toml_quote(k)} = {_toml_quote(v)}" for k, v in prof["http_headers"].items())
+        lines.append(f"http_headers = {{ {hdr_pairs} }}")
+    if prof.get("query_params"):
+        qp_pairs = ", ".join(f"{_toml_quote(k)} = {_toml_quote(v)}" for k, v in prof["query_params"].items())
+        lines.append(f"query_params = {{ {qp_pairs} }}")
+    return "\n".join(lines) + "\n"
+
+
+def _build_provider_cli_overrides(prof: Dict[str, Any]) -> Tuple[List[str], Dict[str, str]]:
+    """Build `-c` runtime provider flags and private child `env` secrets (NEVER putting secrets in CLI args)."""
+    pid = prof["provider_id"]
+    secret_val = str(prof.get("_effective_secret") or "").strip()
+    if pid == "codex_login":
+        env_out: Dict[str, str] = {}
+        dotenv = load_local_dotenv()
+        for sk in ("CODEX_API_KEY", "OPENAI_API_KEY"):
+            if dotenv.get(sk):
+                env_out[sk] = dotenv[sk]
+        return (["-c", 'model_provider="openai"'], env_out)
+
+    base_url = _validate_http_base_url(prof.get("base_url") or "")
+    if prof.get("requires_auth") and not secret_val:
+        raise ValueError(
+            f"Provider '{prof['name']}' requires an API key. "
+            f"Open Co -> Settings to save your {prof['name']} API key "
+            f"(or set {prof['export_env_key']} in ~/.gemini/codex-collab.env)."
+        )
+
+    ckey = prof["codex_key"] or f"co_{pid}"
+    table_fields: List[str] = [
+        f"name={_toml_quote(prof['name'])}",
+        f"base_url={_toml_quote(base_url)}",
+        'wire_api="responses"',
+    ]
+    child_secrets: Dict[str, str] = {}
+    if secret_val:
+        table_fields.append('env_key="CO_ACTIVE_PROVIDER_API_KEY"')
+        child_secrets["CO_ACTIVE_PROVIDER_API_KEY"] = secret_val
+    else:
+        table_fields.append("requires_openai_auth=false")
+
+    hdrs = _validate_kv_map(prof.get("http_headers"), field_name="http_headers", forbid_auth_header=True)
+    if hdrs:
+        inner_h = ", ".join(f"{_toml_quote(k)}={_toml_quote(v)}" for k, v in hdrs.items())
+        table_fields.append(f"http_headers={{{inner_h}}}")
+
+    qps = _validate_kv_map(prof.get("query_params"), field_name="query_params", forbid_auth_header=True)
+    if qps:
+        inner_q = ", ".join(f"{_toml_quote(k)}={_toml_quote(v)}" for k, v in qps.items())
+        table_fields.append(f"query_params={{{inner_q}}}")
+
+    cli_flags = [
+        "-c",
+        f"model_provider={_toml_quote(ckey)}",
+        "-c",
+        f"model_providers.{ckey}={{{', '.join(table_fields)}}}",
+    ]
+    return (cli_flags, child_secrets)
+
+
+def _with_provider_config_lock(fn: Callable[[], Any]) -> Any:
+    ensure_private_dir(STATE_DIR, verify_state_root=True)
+    with REGISTRY_LOCK:
+        return with_file_lock(STATE_DIR / ".provider_config.lock", fn)
+
+
+def _read_provider_config_snapshot() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def _read_pair() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        prefs = read_json_optional(STATE_DIR / "ui_prefs.json") or {}
+        secs = read_json_optional(STATE_DIR / "provider_secrets.json") or {}
+        return prefs, secs
+
+    if not STATE_DIR.exists():
+        return ({}, {})
+    return _with_provider_config_lock(_read_pair)
+
+
+def _resolve_active_provider_id(
+    provider_override: Optional[str],
+    dotenv: Dict[str, str],
+    ui_prefs: Dict[str, Any],
+    srv_env: Dict[str, Any],
+) -> str:
+    proc_prov = os.environ.get("CODEX_PROVIDER", "").strip()
+    srv_prov = str(srv_env.get("CODEX_PROVIDER") or "").strip()
+    env_override = proc_prov if (proc_prov and proc_prov != srv_prov) else None
+    raw_active = (
+        provider_override
+        or dotenv.get("CODEX_PROVIDER")
+        or env_override
+        or ui_prefs.get("active_provider")
+        or srv_prov
+        or "codex_login"
+    )
+    active_pid = str(raw_active).strip().lower()
+    return active_pid if active_pid in PROVIDER_PRESETS else "codex_login"
+
+
+def get_live_defaults(provider_override: Optional[str] = None) -> Tuple[str, Optional[str], str, str, int, Dict[str, str], Dict[str, Any]]:
     cfg_override = os.environ.get("CODEX_MCP_CONFIG_PATH", "").strip()
     cfg_path = Path(cfg_override) if cfg_override else (PLUGIN_ROOT / "mcp_config.json")
     cfg = read_json_strict_if_exists(cfg_path)
     srv_env = (((cfg.get("mcpServers") or {}).get("codex_collab") or {}).get("env")) or {}
     dotenv = load_local_dotenv()
-    ui_prefs = read_json_optional(STATE_DIR / "ui_prefs.json") or {}
+    ui_prefs, secrets_map = _read_provider_config_snapshot()
 
-    explicit_bin_raw = dotenv.get("CODEX_BIN") or srv_env.get("CODEX_BIN") or os.environ.get("CODEX_BIN")
+    explicit_bin_raw = (
+        dotenv.get("CODEX_BIN")
+        or ui_prefs.get("codex_bin")
+        or srv_env.get("CODEX_BIN")
+        or os.environ.get("CODEX_BIN")
+    )
     explicit_bin = str(explicit_bin_raw).strip() if explicit_bin_raw is not None else ""
     codex_bin = resolve_codex_bin(explicit_bin if explicit_bin else "")
 
-    model = (
-        str(
-            dotenv.get("CODEX_DEFAULT_MODEL")
-            or ui_prefs.get("default_model")
-            or srv_env.get("CODEX_DEFAULT_MODEL")
-            or ""
-        ).strip()
-        or DEFAULT_MODEL_ENV
-    )
-    eff = (
-        str(
-            dotenv.get("CODEX_DEFAULT_EFFORT")
-            or ui_prefs.get("default_effort")
-            or srv_env.get("CODEX_DEFAULT_EFFORT")
-            or ""
-        )
-        .strip()
-        .lower()
-        or DEFAULT_EFFORT
-    )
-    if eff not in VALID_EFFORTS:
-        eff = DEFAULT_EFFORT
+    active_pid = _resolve_active_provider_id(provider_override, dotenv, ui_prefs, srv_env)
+
+    prof = _resolve_provider_profile(active_pid, ui_prefs, secrets_map, dotenv, srv_env)
+    model = prof["model"]
+    eff = prof["effort"]
 
     raw_speed = (
         str(
@@ -516,7 +955,12 @@ def get_live_defaults() -> Tuple[str, Optional[str], str, str, int, Dict[str, st
     )
     default_speed = SPEED_ALIASES.get(raw_speed, DEFAULT_SPEED) if raw_speed else DEFAULT_SPEED
 
-    raw_max = dotenv.get("CODEX_MAX_JOBS") or srv_env.get("CODEX_MAX_JOBS") or DEFAULT_MAX_JOBS
+    raw_max = (
+        dotenv.get("CODEX_MAX_JOBS")
+        or ui_prefs.get("max_jobs")
+        or srv_env.get("CODEX_MAX_JOBS")
+        or DEFAULT_MAX_JOBS
+    )
     try:
         max_jobs = max(1, int(raw_max))
     except (TypeError, ValueError):
@@ -527,12 +971,21 @@ def get_live_defaults() -> Tuple[str, Optional[str], str, str, int, Dict[str, st
         if dotenv.get(secret_key):
             secret_env[secret_key] = dotenv[secret_key]
 
-    return codex_bin, model, eff, default_speed, max_jobs, secret_env
+    return codex_bin, model, eff, default_speed, max_jobs, secret_env, prof
 
 
 def build_child_env(codex_bin: str, secret_env: Dict[str, str]) -> Dict[str, str]:
     env = os.environ.copy()
     env.update(secret_env)
+
+    if any(env.get(pk) for pk in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy")):
+        existing_np = [x.strip() for x in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if x.strip()]
+        for loop_host in ("localhost", "127.0.0.1", "::1"):
+            if loop_host not in existing_np:
+                existing_np.append(loop_host)
+        np_val = ",".join(existing_np)
+        env["NO_PROXY"] = np_val
+        env["no_proxy"] = np_val
 
     bin_path = Path(codex_bin)
     priority_dirs = [
@@ -730,6 +1183,8 @@ def claim_or_prepare_reply_turn(
                             "ephemeral": bool(meta.get("ephemeral", False)),
                             "model": meta.get("model"),
                             "effort": meta.get("effort"),
+                            "provider_id": meta.get("provider_id") or "codex_login",
+                            "provider_base_url": meta.get("provider_base_url") or "",
                             "speed": meta.get("speed"),
                             "effective_speed": meta.get("effective_speed"),
                             "conversation_id": meta.get("conversation_id"),
@@ -765,6 +1220,8 @@ def claim_or_prepare_reply_turn(
 
             next_turn = int(rec.get("turn_index") or 1) + 1
             updated = dict(rec)
+            if not updated.get("provider_id"):
+                updated["provider_id"] = "codex_login"
             updated["turn_index"] = next_turn
             updated["active_job_id"] = new_job_id
             if caller_supplied_cwd:
@@ -1207,6 +1664,10 @@ def maybe_publish_live_thread_id(job_dir: Path, meta: Dict[str, Any], live: Opti
             "turn_index": int(meta.get("turn_index") or 1),
             "active_job_id": job_dir.name,
         }
+        if meta.get("provider_id"):
+            rec_patch["provider_id"] = str(meta["provider_id"])
+        if meta.get("provider_base_url") is not None:
+            rec_patch["provider_base_url"] = str(meta.get("provider_base_url") or "")
         if meta.get("speed"):
             rec_patch["speed"] = str(meta["speed"])
         if meta.get("effective_speed"):
@@ -1267,6 +1728,7 @@ def build_job_snapshot(job_id: str, tail_lines: int = 25, include_output: bool =
         "sandbox": meta.get("sandbox"),
         "effort": meta.get("effort"),
         "model": meta.get("model"),
+        "provider": meta.get("provider_id") or "codex_login",
         "speed": eff_speed,
         "fast": eff_speed in ("fast", "ultrafast") if eff_speed else None,
         "worktree": is_wt,
@@ -1449,6 +1911,8 @@ def spawn_codex_job(
     sandbox: str,
     effort: Optional[str],
     model: Optional[str],
+    provider_id: str,
+    provider_base_url: str = "",
     speed: str,
     effective_speed: str,
     worktree: bool,
@@ -1495,6 +1959,8 @@ def spawn_codex_job(
             "sandbox": sandbox,
             "effort": effort,
             "model": model,
+            "provider_id": provider_id,
+            "provider_base_url": provider_base_url,
             "speed": speed,
             "effective_speed": effective_speed,
             "worktree": worktree,
@@ -1674,6 +2140,8 @@ def spawn_codex_job(
                             "ephemeral": False,
                             "model": model,
                             "effort": effort,
+                            "provider_id": provider_id,
+                            "provider_base_url": provider_base_url,
                             "speed": speed,
                             "effective_speed": effective_speed,
                             "turn_index": turn_index,
@@ -1789,7 +2257,26 @@ def validate_common_args(
     default_effort: Optional[str] = None,
     allow_worktree: bool = True,
 ) -> Dict[str, Any]:
-    codex_bin, live_default_model, live_default_effort, live_default_speed, live_max_jobs, secret_env = get_live_defaults()
+    raw_provider = args.get("provider")
+    provider_override: Optional[str] = None
+    if raw_provider is not None:
+        if not isinstance(raw_provider, str):
+            raise ValueError("provider must be a string")
+        p_clean = raw_provider.strip().lower()
+        if p_clean:
+            if p_clean not in VALID_PROVIDERS:
+                raise ValueError(f"Invalid provider {raw_provider!r}. Must be one of {VALID_PROVIDERS}")
+            provider_override = p_clean
+
+    (
+        codex_bin,
+        live_default_model,
+        live_default_effort,
+        live_default_speed,
+        live_max_jobs,
+        secret_env,
+        provider_prof,
+    ) = get_live_defaults(provider_override=provider_override)
     effective_default_effort = default_effort if default_effort is not None else live_default_effort
 
     cwd_raw = args.get("cwd") or os.path.expanduser("~")
@@ -1810,6 +2297,18 @@ def validate_common_args(
             effort = None
         elif effort not in VALID_EFFORTS:
             raise ValueError(f"Invalid effort '{effort}'. Must be one of {VALID_EFFORTS}")
+        elif provider_prof["provider_id"] == "deepseek" and effort in ("max", "ultra"):
+            # DeepSeek /v1/responses natively supports `none | low | high | max` (mapping `ultra` -> `max`);
+            # keep `none` if the user explicitly configured DeepSeek in non-thinking mode.
+            effort = "none" if provider_prof.get("effort") == "none" else "max"
+        elif (
+            provider_prof["provider_id"] not in ("codex_login", "openai_api", "deepseek")
+            and effort in ("max", "ultra")
+            and provider_prof.get("effort") not in ("max", "ultra")
+        ):
+            # Other third-party /responses endpoints (OpenRouter, Ollama, LM Studio, Custom) do not accept
+            # OpenAI's proprietary `max`/`ultra` tiers; adapt automatically to the provider's configured effort.
+            effort = str(provider_prof.get("effort") or "high")
 
     model = args.get("model")
     if model is not None:
@@ -1847,8 +2346,36 @@ def validate_common_args(
     if not isinstance(extra_config_raw, list):
         raise ValueError("extra_config must be a list of 'key=value' strings")
     extra_config = [str(c) for c in extra_config_raw if str(c).strip()]
+    for kv in extra_config:
+        if re.match(r"^\s*model_providers?(?:\s*=|\.)", kv):
+            raise ValueError(
+                "Do not override model_provider or model_providers in extra_config; "
+                "configure providers in Co -> Settings or pass provider=..."
+            )
 
     requested_speed, service_tier, effective_speed = _resolve_call_speed(args, live_default_speed, extra_config)
+    raw_speed_arg = args.get("speed")
+    norm_speed_arg = (
+        normalize_speed_mode(raw_speed_arg, field_name="speed")
+        if (raw_speed_arg is not None and str(raw_speed_arg).strip() != "")
+        else None
+    )
+    caller_forced_fast = (args.get("fast") is True) or (norm_speed_arg in ("fast", "ultrafast"))
+    if not provider_prof.get("supports_fast_tier", True) and not caller_forced_fast:
+        has_explicit_tier = any(re.match(r"^\s*service_tier\s*=", kv) for kv in extra_config)
+        if not has_explicit_tier:
+            requested_speed = "standard"
+            service_tier = "default"
+            effective_speed = "standard"
+
+    provider_cli_flags, provider_secret_env = _build_provider_cli_overrides(provider_prof)
+    merged_secret_env = dict(secret_env)
+    merged_secret_env.update(provider_secret_env)
+    if provider_prof["provider_id"] != "codex_login" and not model:
+        raise ValueError(
+            f"Provider '{provider_prof['name']}' requires a model slug. "
+            "Open Co -> Settings to set a model name (or pass `model=...`)."
+        )
 
     wait_seconds = args.get("wait_seconds", DEFAULT_WAIT_SECONDS)
     try:
@@ -1883,6 +2410,9 @@ def validate_common_args(
         "sandbox": sandbox,
         "effort": effort,
         "model": model,
+        "provider_id": provider_prof["provider_id"],
+        "provider_base_url": str(provider_prof.get("base_url") or ""),
+        "provider_cli_flags": provider_cli_flags,
         "speed": requested_speed,
         "service_tier": service_tier,
         "effective_speed": effective_speed,
@@ -1896,7 +2426,7 @@ def validate_common_args(
         "request_id": request_id,
         "conversation_id": conversation_id,
         "max_jobs": live_max_jobs,
-        "secret_env": secret_env,
+        "secret_env": merged_secret_env,
     }
 
 
@@ -1945,6 +2475,8 @@ def handle_codex_run(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext
         cmd.extend(["--add-dir", d])
     if cfg["model"]:
         cmd.extend(["-m", cfg["model"]])
+    if cfg["provider_cli_flags"]:
+        cmd.extend(cfg["provider_cli_flags"])
     if cfg["effort"]:
         cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
     if cfg["service_tier"]:
@@ -1970,6 +2502,8 @@ def handle_codex_run(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext
         sandbox=cfg["sandbox"],
         effort=cfg["effort"],
         model=cfg["model"],
+        provider_id=cfg["provider_id"],
+        provider_base_url=cfg["provider_base_url"],
         speed=cfg["speed"],
         effective_speed=cfg["effective_speed"],
         worktree=cfg["worktree"],
@@ -2031,6 +2565,8 @@ def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitConte
                 if cand and Path(str(cand)).is_dir():
                     reply_args["cwd"] = str(cand)
                     break
+        if not reply_args.get("provider") and claimed.get("provider_id"):
+            reply_args["provider"] = str(claimed["provider_id"])
         if not reply_args.get("model") and claimed.get("model"):
             reply_args["model"] = str(claimed["model"])
         if not reply_args.get("effort") and claimed.get("effort"):
@@ -2045,6 +2581,16 @@ def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitConte
             reply_args["conversation_id"] = str(claimed["conversation_id"])
 
         cfg = validate_common_args(reply_args, default_effort=None, allow_worktree=False)
+        orig_base = str(claimed.get("provider_base_url") or "").strip()
+        cur_base = str(cfg.get("provider_base_url") or "").strip()
+        if not args.get("provider") and orig_base and cur_base:
+            o_sp = urllib.parse.urlsplit(orig_base)
+            c_sp = urllib.parse.urlsplit(cur_base)
+            if (o_sp.scheme.lower(), o_sp.netloc.lower()) != (c_sp.scheme.lower(), c_sp.netloc.lower()):
+                raise ValueError(
+                    f"Provider '{cfg['provider_id']}' Base URL changed since thread {thread_id} started "
+                    f"({o_sp.netloc} -> {c_sp.netloc}); start a fresh codex_run or pass provider='{cfg['provider_id']}' explicitly."
+                )
     except Exception:
         release_thread_claim_on_abort(thread_id, job_dir.name, revert_turn_index=True)
         shutil.rmtree(job_dir, ignore_errors=True)
@@ -2067,6 +2613,8 @@ def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitConte
         cmd.append("--skip-git-repo-check")
     if cfg["model"]:
         cmd.extend(["-m", cfg["model"]])
+    if cfg["provider_cli_flags"]:
+        cmd.extend(cfg["provider_cli_flags"])
     if cfg["effort"]:
         cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
     if cfg["service_tier"]:
@@ -2092,6 +2640,8 @@ def handle_codex_reply(args: Dict[str, Any], wait_ctx: Optional[RequestWaitConte
         sandbox=cfg["sandbox"],
         effort=cfg["effort"],
         model=cfg["model"],
+        provider_id=cfg["provider_id"],
+        provider_base_url=cfg["provider_base_url"],
         speed=cfg["speed"],
         effective_speed=cfg["effective_speed"],
         worktree=inherited_worktree,
@@ -2114,7 +2664,7 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
     if unknown_keys:
         raise ValueError(
             f"codex_review rejected unsupported argument(s): {', '.join(unknown_keys)}. "
-            "Reviews run strictly read-only without custom config/provider overrides."
+            "Reviews run strictly read-only without arbitrary -c config overrides."
         )
 
     review_args = dict(args)
@@ -2196,6 +2746,8 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
             cmd.append("--ephemeral")
         if cfg["model"]:
             cmd.extend(["-m", cfg["model"]])
+        if cfg["provider_cli_flags"]:
+            cmd.extend(cfg["provider_cli_flags"])
         if cfg["effort"]:
             cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
         if cfg["service_tier"]:
@@ -2211,6 +2763,7 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
             sandbox="read-only",
             effort=cfg["effort"],
             model=cfg["model"],
+            provider_id=cfg["provider_id"],
             speed=cfg["speed"],
             effective_speed=cfg["effective_speed"],
             worktree=False,
@@ -2250,6 +2803,8 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
         cmd.extend(["--title", title])
     if cfg["model"]:
         cmd.extend(["-m", cfg["model"]])
+    if cfg["provider_cli_flags"]:
+        cmd.extend(cfg["provider_cli_flags"])
     if cfg["effort"]:
         cmd.extend(["-c", f'model_reasoning_effort="{cfg["effort"]}"'])
     if cfg["service_tier"]:
@@ -2271,6 +2826,8 @@ def handle_codex_review(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCont
         sandbox="read-only",
         effort=cfg["effort"],
         model=cfg["model"],
+        provider_id=cfg["provider_id"],
+        provider_base_url=cfg["provider_base_url"],
         speed=cfg["speed"],
         effective_speed=cfg["effective_speed"],
         worktree=False,
@@ -2678,32 +3235,100 @@ def _extract_prompt_preview(job_dir: Path, meta: Dict[str, Any], max_chars: int 
     return _extract_human_title(job_dir, meta, max_chars=max_chars)
 
 
+def _build_settings_payload() -> Dict[str, Any]:
+    """Return UI-safe multi-provider configuration state (NEVER exposing raw API keys)."""
+    cfg_override = os.environ.get("CODEX_MCP_CONFIG_PATH", "").strip()
+    cfg_path = Path(cfg_override) if cfg_override else (PLUGIN_ROOT / "mcp_config.json")
+    cfg = read_json_strict_if_exists(cfg_path)
+    srv_env = (((cfg.get("mcpServers") or {}).get("codex_collab") or {}).get("env")) or {}
+    dotenv = load_local_dotenv()
+    ui_prefs, secrets_map = _read_provider_config_snapshot()
+    active_pid = _resolve_active_provider_id(None, dotenv, ui_prefs, srv_env)
+
+    providers_view: Dict[str, Dict[str, Any]] = {}
+    for pid in VALID_PROVIDERS:
+        prof = _resolve_provider_profile(pid, ui_prefs, secrets_map, dotenv, srv_env)
+        public_prof = {k: v for k, v in prof.items() if not k.startswith("_")}
+        public_prof["toml_snippet"] = _build_toml_export_snippet(prof)
+        providers_view[pid] = public_prof
+
+    raw_max = (
+        dotenv.get("CODEX_MAX_JOBS")
+        or ui_prefs.get("max_jobs")
+        or srv_env.get("CODEX_MAX_JOBS")
+        or DEFAULT_MAX_JOBS
+    )
+    try:
+        max_jobs = max(1, int(raw_max))
+    except (TypeError, ValueError):
+        max_jobs = DEFAULT_MAX_JOBS
+
+    raw_speed = (
+        str(
+            dotenv.get("CODEX_DEFAULT_SPEED")
+            or ui_prefs.get("default_speed")
+            or srv_env.get("CODEX_DEFAULT_SPEED")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    default_speed = SPEED_ALIASES.get(raw_speed, DEFAULT_SPEED) if raw_speed else DEFAULT_SPEED
+
+    return {
+        "active_provider": active_pid,
+        "provider_order": list(VALID_PROVIDERS),
+        "providers": providers_view,
+        "default_speed": default_speed,
+        "codex_config_speed": detect_codex_config_speed(),
+        "max_jobs": max_jobs,
+        "custom_codex_bin": str(ui_prefs.get("codex_bin") or ""),
+    }
+
+
 def _build_engine_info() -> Dict[str, Any]:
     codex_bin = ""
     model: Optional[str] = DEFAULT_MODEL_ENV
     eff = DEFAULT_EFFORT
     default_speed = DEFAULT_SPEED
     max_jobs = DEFAULT_MAX_JOBS
+    active_pid = "codex_login"
+    active_label = "Codex Login"
+    supports_fast = True
+    auth_ready = True
     bin_err: Optional[str] = None
     try:
-        codex_bin, model, eff, default_speed, max_jobs, _ = get_live_defaults()
+        codex_bin, model, eff, default_speed, max_jobs, _, prof = get_live_defaults()
+        active_pid = prof["provider_id"]
+        active_label = prof["name"]
+        supports_fast = bool(prof.get("supports_fast_tier", True))
+        auth_ready = bool(prof.get("auth_ready", True))
     except Exception as exc:
         bin_err = str(exc)
-        ui_prefs = read_json_optional(STATE_DIR / "ui_prefs.json") or {}
-        if ui_prefs.get("default_model"):
-            model = str(ui_prefs["default_model"]).strip()
-        if str(ui_prefs.get("default_effort") or "").strip().lower() in VALID_EFFORTS:
-            eff = str(ui_prefs["default_effort"]).strip().lower()
-        raw_sp = str(ui_prefs.get("default_speed") or "").strip().lower()
-        if raw_sp in SPEED_ALIASES:
-            default_speed = SPEED_ALIASES[raw_sp]
+        st = _build_settings_payload()
+        active_pid = st["active_provider"]
+        cur_p = st["providers"].get(active_pid) or {}
+        active_label = str(cur_p.get("name") or active_pid)
+        model = cur_p.get("model") or model
+        eff = str(cur_p.get("effort") or eff)
+        supports_fast = bool(cur_p.get("supports_fast_tier", True))
+        auth_ready = bool(cur_p.get("auth_ready", False))
+        default_speed = st["default_speed"]
+        max_jobs = st["max_jobs"]
 
     codex_cfg_speed = detect_codex_config_speed()
-    effective_speed = codex_cfg_speed if default_speed == "inherit" else default_speed
+    if not supports_fast:
+        effective_speed = "standard"
+    else:
+        effective_speed = codex_cfg_speed if default_speed == "inherit" else default_speed
 
     info: Dict[str, Any] = {
         "codex_bin": codex_bin,
         "codex_version": get_codex_version_cached(codex_bin) if codex_bin else "codex missing",
+        "active_provider": active_pid,
+        "active_provider_label": active_label,
+        "supports_fast_tier": supports_fast,
+        "auth_ready": auth_ready,
         "default_model": model or "default",
         "default_effort": eff,
         "default_speed": default_speed,
@@ -3290,6 +3915,7 @@ def _build_sessions_from_jobs(all_job_rows: List[Dict[str, Any]]) -> List[Dict[s
                 "turn_count": len(ordered),
                 "max_turn_index": max(int(r.get("turn_index") or 1) for r in ordered),
                 "model": latest.get("model"),
+                "provider": latest.get("provider"),
                 "effort": latest.get("effort"),
                 "speed": latest.get("speed"),
                 "ephemeral": bool(first.get("ephemeral", False)),
@@ -3494,6 +4120,7 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
                 "worktree": bool(meta.get("worktree", False)),
                 "effort": meta.get("effort"),
                 "model": meta.get("model"),
+                "provider": meta.get("provider_id") or "codex_login",
                 "speed": meta.get("effective_speed"),
                 "sandbox": meta.get("sandbox"),
                 "started_at": round(started, 2),
@@ -3567,6 +4194,7 @@ def handle_codex_console(args: Dict[str, Any], wait_ctx: Optional[RequestWaitCon
 
     return {
         "engine": engine,
+        "settings": _build_settings_payload(),
         "inventory": {
             "total_retained_jobs": total_retained,
             "total_sessions": len(sessions),
@@ -3642,18 +4270,510 @@ def handle_codex_set_defaults(args: Dict[str, Any], wait_ctx: Optional[RequestWa
     if validated_effort is None and validated_model is None and validated_speed is None:
         raise ValueError("Provide at least one of default_effort, default_model, or default_speed")
 
+    default_act_pid = _build_settings_payload()["active_provider"]
+
     def _tx(cur: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
+        act_pid = default_act_pid if default_act_pid in PROVIDER_PRESETS else "codex_login"
         if validated_effort is not None:
-            cur["default_effort"] = validated_effort
+            if act_pid == "codex_login":
+                cur["default_effort"] = validated_effort
+            provs = cur.setdefault("providers", {})
+            if isinstance(provs, dict):
+                p_rec = provs.setdefault(act_pid, {})
+                if isinstance(p_rec, dict):
+                    p_rec["effort"] = validated_effort
         if validated_model is not None:
-            cur["default_model"] = validated_model
+            if act_pid == "codex_login":
+                cur["default_model"] = validated_model
+            provs = cur.setdefault("providers", {})
+            if isinstance(provs, dict):
+                p_rec = provs.setdefault(act_pid, {})
+                if isinstance(p_rec, dict):
+                    p_rec["model"] = validated_model
         if validated_speed is not None:
             cur["default_speed"] = validated_speed
         cur["updated_at"] = time.time()
         return dict(cur), True
 
-    prefs = _with_registry("ui_prefs.json", _tx)
-    return {"ok": True, "preferences": prefs, "engine": _build_engine_info()}
+    prefs = _with_provider_config_lock(lambda: _with_registry("ui_prefs.json", _tx))
+    return {
+        "ok": True,
+        "preferences": prefs,
+        "engine": _build_engine_info(),
+        "settings": _build_settings_payload(),
+    }
+
+
+def handle_codex_get_settings(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    del args, wait_ctx
+    return {
+        "ok": True,
+        "engine": _build_engine_info(),
+        "settings": _build_settings_payload(),
+    }
+
+
+def handle_codex_save_provider(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    del wait_ctx
+    raw_pid = args.get("provider_id")
+    if not isinstance(raw_pid, str) or raw_pid.strip().lower() not in PROVIDER_PRESETS:
+        raise ValueError(f"Invalid provider_id {raw_pid!r}; expected one of {VALID_PROVIDERS}")
+    pid = raw_pid.strip().lower()
+    preset = PROVIDER_PRESETS[pid]
+
+    raw_set_active = args.get("set_active", True)
+    if not isinstance(raw_set_active, bool):
+        raise TypeError("set_active must be a boolean")
+
+    raw_name = args.get("name")
+    validated_name: Optional[str] = None
+    if raw_name is not None:
+        if not isinstance(raw_name, str):
+            raise TypeError("name must be a string")
+        n_clean = raw_name.strip()
+        if len(n_clean) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in n_clean):
+            raise ValueError("Provider display name must be <= 64 printable characters")
+        validated_name = n_clean or preset["label"]
+
+    raw_base_url = args.get("base_url")
+    validated_url: Optional[str] = None
+    if pid != "codex_login" and raw_base_url is not None:
+        if not isinstance(raw_base_url, str):
+            raise TypeError("base_url must be a string")
+        validated_url = _validate_http_base_url(raw_base_url, allow_empty=False)
+
+    raw_model = args.get("model")
+    validated_model: Optional[str] = None
+    if raw_model is not None:
+        if not isinstance(raw_model, str):
+            raise TypeError("model must be a string")
+        m_clean = raw_model.strip()
+        if not m_clean:
+            if pid != "codex_login":
+                raise ValueError("Model slug is required for custom/API providers")
+            validated_model = preset["default_model"]
+        else:
+            if not MODEL_SLUG_RE.match(m_clean):
+                raise ValueError(f"Invalid model slug: {raw_model!r}")
+            validated_model = m_clean
+
+    raw_effort = args.get("effort")
+    validated_effort: Optional[str] = None
+    if raw_effort is not None:
+        if not isinstance(raw_effort, str):
+            raise TypeError("effort must be a string")
+        e_clean = raw_effort.strip().lower()
+        if e_clean not in VALID_EFFORTS:
+            raise ValueError(f"Invalid effort {raw_effort!r}; expected one of {VALID_EFFORTS}")
+        validated_effort = e_clean
+
+    raw_req_auth = args.get("requires_auth")
+    validated_req_auth: Optional[bool] = None
+    if raw_req_auth is not None:
+        if not isinstance(raw_req_auth, bool):
+            raise TypeError("requires_auth must be a boolean")
+        validated_req_auth = raw_req_auth
+
+    validated_headers: Optional[Dict[str, str]] = None
+    if "http_headers" in args:
+        validated_headers = _validate_kv_map(args.get("http_headers"), field_name="http_headers", forbid_auth_header=True)
+
+    validated_qparams: Optional[Dict[str, str]] = None
+    if "query_params" in args:
+        validated_qparams = _validate_kv_map(args.get("query_params"), field_name="query_params", forbid_auth_header=True)
+
+    validated_speed: Optional[str] = None
+    if args.get("default_speed") is not None:
+        validated_speed = normalize_speed_mode(args.get("default_speed"), field_name="default_speed")
+
+    validated_max_jobs: Optional[int] = None
+    if args.get("max_jobs") is not None:
+        raw_mj = args.get("max_jobs")
+        if isinstance(raw_mj, bool):
+            raise TypeError("max_jobs must be an integer")
+        try:
+            validated_max_jobs = max(1, min(int(raw_mj), 100000))
+        except (TypeError, ValueError):
+            raise ValueError("max_jobs must be an integer between 1 and 100000")
+
+    validated_codex_bin: Optional[str] = None
+    if "codex_bin" in args and args.get("codex_bin") is not None:
+        raw_cb = args.get("codex_bin")
+        if not isinstance(raw_cb, str):
+            raise TypeError("codex_bin must be a string")
+        cb_clean = raw_cb.strip()
+        if cb_clean:
+            resolve_codex_bin(cb_clean)
+        validated_codex_bin = cb_clean
+
+    raw_api_key = args.get("api_key")
+    new_secret: Optional[str] = None
+    if raw_api_key is not None:
+        if not isinstance(raw_api_key, str):
+            raise TypeError("api_key must be a string")
+        k_clean = raw_api_key.strip()
+        if any(ord(c) < 32 or ord(c) == 127 for c in k_clean):
+            raise ValueError("api_key must not contain control characters")
+        if k_clean:
+            if pid == "codex_login":
+                raise ValueError(
+                    "codex_login uses native `codex login`; select 'openai_api' to authenticate with an OpenAI API key"
+                )
+            new_secret = k_clean
+
+    clear_key = args.get("clear_api_key", False)
+    if not isinstance(clear_key, bool):
+        raise TypeError("clear_api_key must be a boolean")
+
+    def _commit_prefs_and_secrets() -> None:
+        def _save_prefs(cur: Dict[str, Any]) -> Tuple[None, bool]:
+            if raw_set_active:
+                cur["active_provider"] = pid
+            provs = cur.get("providers")
+            if not isinstance(provs, dict):
+                provs = {}
+                cur["providers"] = provs
+            p_entry = provs.get(pid)
+            if not isinstance(p_entry, dict):
+                p_entry = {}
+                provs[pid] = p_entry
+
+            if validated_name is not None:
+                p_entry["name"] = validated_name
+            if validated_url is not None:
+                p_entry["base_url"] = validated_url
+            if validated_model is not None:
+                p_entry["model"] = validated_model
+                if pid == "codex_login":
+                    cur["default_model"] = validated_model
+            if validated_effort is not None:
+                p_entry["effort"] = validated_effort
+                if pid == "codex_login":
+                    cur["default_effort"] = validated_effort
+            if validated_req_auth is not None:
+                p_entry["requires_auth"] = validated_req_auth
+            if validated_headers is not None:
+                p_entry["http_headers"] = validated_headers
+            if validated_qparams is not None:
+                p_entry["query_params"] = validated_qparams
+            if validated_speed is not None:
+                cur["default_speed"] = validated_speed
+            if validated_max_jobs is not None:
+                cur["max_jobs"] = validated_max_jobs
+            if validated_codex_bin is not None:
+                if validated_codex_bin:
+                    cur["codex_bin"] = validated_codex_bin
+                else:
+                    cur.pop("codex_bin", None)
+            cur["updated_at"] = time.time()
+            return None, True
+
+        def _save_sec(sec_cur: Dict[str, Any]) -> Tuple[None, bool]:
+            if clear_key and not new_secret:
+                if pid in sec_cur:
+                    sec_cur.pop(pid, None)
+                    return None, True
+                return None, False
+            if new_secret and sec_cur.get(pid) != new_secret:
+                sec_cur[pid] = new_secret
+                return None, True
+            return None, False
+
+        _with_registry("ui_prefs.json", _save_prefs)
+        if new_secret is not None or clear_key:
+            _with_registry("provider_secrets.json", _save_sec)
+
+    _with_provider_config_lock(_commit_prefs_and_secrets)
+    return {
+        "ok": True,
+        "engine": _build_engine_info(),
+        "settings": _build_settings_payload(),
+    }
+
+
+class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        sp = urllib.parse.urlsplit(newurl)
+        if sp.scheme not in ("http", "https"):
+            raise urllib.error.URLError(f"Blocked redirect to non-HTTP(S) scheme: {sp.scheme!r}")
+        old_sp = urllib.parse.urlsplit(req.full_url)
+        if (sp.scheme.lower(), sp.netloc.lower()) != (old_sp.scheme.lower(), old_sp.netloc.lower()):
+            raise urllib.error.URLError(
+                f"Blocked cross-origin redirect ({old_sp.netloc} -> {sp.netloc}); "
+                f"set Base URL directly to {sp.scheme}://{sp.netloc}..."
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def handle_codex_test_provider(args: Dict[str, Any], wait_ctx: Optional[RequestWaitContext] = None) -> Dict[str, Any]:
+    del wait_ctx
+    raw_pid = args.get("provider_id") or "codex_login"
+    if not isinstance(raw_pid, str) or raw_pid.strip().lower() not in PROVIDER_PRESETS:
+        raise ValueError(f"Invalid provider_id {raw_pid!r}")
+    pid = raw_pid.strip().lower()
+
+    cfg_override = os.environ.get("CODEX_MCP_CONFIG_PATH", "").strip()
+    cfg_path = Path(cfg_override) if cfg_override else (PLUGIN_ROOT / "mcp_config.json")
+    cfg = read_json_strict_if_exists(cfg_path)
+    srv_env = (((cfg.get("mcpServers") or {}).get("codex_collab") or {}).get("env")) or {}
+    dotenv = load_local_dotenv()
+    ui_prefs, secrets_map = _read_provider_config_snapshot()
+    prof = _resolve_provider_profile(pid, ui_prefs, secrets_map, dotenv, srv_env)
+
+    t0 = time.perf_counter()
+    if pid == "codex_login":
+        try:
+            if "codex_bin" in args and args.get("codex_bin") is not None:
+                if not isinstance(args.get("codex_bin"), str):
+                    raise TypeError("codex_bin must be a string")
+                arg_cb = args["codex_bin"].strip()
+                explicit_bin = arg_cb or str(
+                    dotenv.get("CODEX_BIN")
+                    or srv_env.get("CODEX_BIN")
+                    or os.environ.get("CODEX_BIN")
+                    or ""
+                ).strip()
+            else:
+                explicit_bin = str(
+                    dotenv.get("CODEX_BIN")
+                    or ui_prefs.get("codex_bin")
+                    or srv_env.get("CODEX_BIN")
+                    or os.environ.get("CODEX_BIN")
+                    or ""
+                ).strip()
+            codex_bin = resolve_codex_bin(explicit_bin if explicit_bin else "")
+            ver = get_codex_version_cached(codex_bin)
+            login_env = {k: dotenv[k] for k in ("CODEX_API_KEY", "OPENAI_API_KEY") if dotenv.get(k)}
+            res = subprocess.run(
+                [codex_bin, "login", "status"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                env=build_child_env(codex_bin, login_env),
+            )
+            ms = int((time.perf_counter() - t0) * 1000)
+            status_line = ((res.stdout or "") + "\n" + (res.stderr or "")).strip().splitlines()
+            first_line = status_line[0].strip() if status_line else "Unknown login status"
+            for sk in ("CODEX_API_KEY", "OPENAI_API_KEY"):
+                sv = str(dotenv.get(sk) or os.environ.get(sk) or "").strip()
+                if sv and len(sv) >= 3:
+                    first_line = first_line.replace(sv, "[REDACTED]")
+            fl_low = first_line.lower()
+            ok = res.returncode == 0 and ("logged in" in fl_low) and ("not logged in" not in fl_low)
+            return {
+                "ok": ok,
+                "provider_id": pid,
+                "status_code": 200 if ok else 401,
+                "latency_ms": ms,
+                "message": f"{first_line} · {ver}" if ok else f"Codex CLI is not logged in ({first_line})",
+                "detail": "Run `codex login` in your terminal, or switch Co to DeepSeek / OpenRouter / OpenAI API / Ollama." if not ok else "",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "provider_id": pid,
+                "status_code": None,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "message": f"Codex CLI check failed: {exc}",
+                "detail": "",
+            }
+
+    base_url = _validate_http_base_url(
+        str(args.get("base_url") if args.get("base_url") is not None else prof.get("base_url") or "")
+    )
+    model = str(args.get("model") if args.get("model") is not None else (prof.get("model") or "")).strip()
+    if not model:
+        raise ValueError("Enter a Model slug before testing connection")
+    if not MODEL_SLUG_RE.match(model):
+        raise ValueError(f"Invalid model slug: {model!r}")
+
+    clear_flag = args.get("clear_api_key", False)
+    if not isinstance(clear_flag, bool):
+        raise TypeError("clear_api_key must be a boolean")
+    if args.get("requires_auth") is not None and not isinstance(args.get("requires_auth"), bool):
+        raise TypeError("requires_auth must be a boolean")
+
+    req_auth = (
+        bool(args["requires_auth"])
+        if isinstance(args.get("requires_auth"), bool)
+        else bool(prof.get("requires_auth"))
+    )
+
+    draft_key = args.get("api_key")
+    if draft_key is not None and not isinstance(draft_key, str):
+        raise TypeError("api_key must be a string")
+    draft_clean = str(draft_key).strip() if isinstance(draft_key, str) else ""
+    if any(ord(c) < 32 or ord(c) == 127 for c in draft_clean):
+        raise ValueError("api_key must not contain control characters")
+
+    test_sp = urllib.parse.urlsplit(base_url)
+    saved_base = str(prof.get("base_url") or "").strip()
+    saved_sp = urllib.parse.urlsplit(saved_base) if saved_base else None
+    origin_changed = bool(
+        saved_sp
+        and saved_sp.netloc
+        and (test_sp.scheme.lower(), test_sp.netloc.lower()) != (saved_sp.scheme.lower(), saved_sp.netloc.lower())
+    )
+
+    if draft_clean:
+        secret_val = draft_clean
+    elif clear_flag or not req_auth:
+        secret_val = ""
+    elif origin_changed:
+        return {
+            "ok": False,
+            "provider_id": pid,
+            "status_code": 401,
+            "latency_ms": 0,
+            "message": f"Base URL host changed ({saved_sp.netloc} -> {test_sp.netloc})",  # type: ignore[union-attr]
+            "detail": "Paste the API key for the new host (or click Save first) so existing credentials are never sent to an unsaved origin.",
+        }
+    else:
+        secret_val = str(prof.get("_effective_secret") or "").strip()
+
+    if req_auth and not secret_val:
+        return {
+            "ok": False,
+            "provider_id": pid,
+            "status_code": 401,
+            "latency_ms": 0,
+            "message": f"Missing API key for {prof['name']}",
+            "detail": "Paste your API key above before testing.",
+        }
+
+    hdrs = _validate_kv_map(
+        args.get("http_headers") if "http_headers" in args else prof.get("http_headers"),
+        field_name="http_headers",
+        forbid_auth_header=True,
+    )
+    qps = _validate_kv_map(
+        args.get("query_params") if "query_params" in args else prof.get("query_params"),
+        field_name="query_params",
+        forbid_auth_header=True,
+    )
+
+    endpoint = base_url.rstrip("/") + "/responses"
+    if qps:
+        endpoint = endpoint + "?" + urllib.parse.urlencode(qps)
+
+    payload_bytes = json.dumps(
+        {
+            "model": model,
+            "input": "Reply with OK.",
+            "max_output_tokens": 16,
+        }
+    ).encode("utf-8")
+
+    req_headers: Dict[str, str] = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": f"Co-Codex-Collab/{SERVER_VERSION}",
+    }
+    req_headers.update(hdrs)
+    if secret_val:
+        req_headers["Authorization"] = f"Bearer {secret_val}"
+
+    def _redact_err(txt: str) -> str:
+        out = txt
+        if secret_val:
+            out = out.replace(secret_val, "[REDACTED]")
+        return out[:360]
+
+    handlers: List[Any] = [_HttpOnlyRedirectHandler()]
+    if (test_sp.hostname or "").lower() in ("localhost", "127.0.0.1", "::1"):
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(endpoint, data=payload_bytes, headers=req_headers, method="POST")
+    try:
+        with opener.open(req, timeout=8) as resp:
+            code = int(getattr(resp, "status", 200) or 200)
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            raw_resp = resp.read(16384).decode("utf-8", errors="ignore").strip()
+            ms = int((time.perf_counter() - t0) * 1000)
+            parsed_json: Any = None
+            if raw_resp and "text/html" not in ctype:
+                try:
+                    parsed_json = json.loads(raw_resp)
+                except Exception:
+                    parsed_json = None
+            if code == 204 or not isinstance(parsed_json, dict):
+                return {
+                    "ok": False,
+                    "provider_id": pid,
+                    "status_code": code,
+                    "latency_ms": ms,
+                    "message": f"Endpoint returned HTTP {code} with non-JSON content instead of a /responses payload",
+                    "detail": "Verify that Base URL points to an OpenAI Responses API root (e.g. https://api.deepseek.com/v1), not a web page.",
+                }
+            return {
+                "ok": 200 <= code < 300,
+                "provider_id": pid,
+                "status_code": code,
+                "latency_ms": ms,
+                "message": f"Connected to {prof['name']} (/responses HTTP {code} · {ms}ms · model: {model})",
+                "detail": "",
+            }
+    except urllib.error.HTTPError as he:
+        ms = int((time.perf_counter() - t0) * 1000)
+        raw_body = ""
+        try:
+            raw_body = he.read(1200).decode("utf-8", errors="ignore")
+        except Exception:
+            raw_body = ""
+        err_msg = ""
+        try:
+            parsed_err = json.loads(raw_body)
+            if isinstance(parsed_err, dict):
+                e_obj = parsed_err.get("error")
+                if isinstance(e_obj, dict):
+                    err_msg = str(e_obj.get("message") or "")
+                elif isinstance(e_obj, str):
+                    err_msg = e_obj
+                elif parsed_err.get("message"):
+                    err_msg = str(parsed_err.get("message") or "")
+                elif parsed_err.get("detail"):
+                    err_msg = str(parsed_err.get("detail") or "")
+        except Exception:
+            err_msg = raw_body.strip()
+        if not err_msg:
+            err_msg = raw_body.strip()
+        clean_detail = _redact_err(err_msg or str(he.reason or ""))
+
+        if he.code in (401, 403):
+            msg = f"Authentication failed (HTTP {he.code}) — verify your API key"
+        elif he.code == 404:
+            msg = "Endpoint returned HTTP 404 on /responses"
+            clean_detail = (
+                "Codex CLI >= 0.154 requires the OpenAI Responses API (<base_url>/responses). "
+                "Ensure Base URL includes /v1 (e.g. https://api.deepseek.com/v1 or https://openrouter.ai/api/v1), "
+                "or route legacy /chat/completions endpoints through OpenRouter or LiteLLM. "
+                + clean_detail
+            ).strip()
+        else:
+            msg = f"Endpoint reachable, but returned HTTP {he.code}"
+        return {
+            "ok": False,
+            "provider_id": pid,
+            "status_code": int(he.code),
+            "latency_ms": ms,
+            "message": msg,
+            "detail": clean_detail,
+        }
+    except Exception as exc:
+        ms = int((time.perf_counter() - t0) * 1000)
+        hint = (
+            "Ensure Ollama / LM Studio / local gateway is running on that port."
+            if "localhost" in base_url or "127.0.0.1" in base_url
+            else "Check network connectivity and Base URL."
+        )
+        return {
+            "ok": False,
+            "provider_id": pid,
+            "status_code": None,
+            "latency_ms": ms,
+            "message": f"Could not connect to {base_url}",
+            "detail": f"{_redact_err(str(exc))} ({hint})",
+        }
 
 
 def read_ui_console_html() -> str:
@@ -3704,7 +4824,12 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "Optional Codex model slug override. Omit by default to use CODEX_DEFAULT_MODEL from mcp_config.json.",
+                    "description": "Optional Codex model slug override. Omit by default to use the active provider's configured model.",
+                },
+                "provider": {
+                    "type": "string",
+                    "enum": list(VALID_PROVIDERS),
+                    "description": "Optional provider profile override ('codex_login', 'deepseek', 'openrouter', 'openai_api', 'ollama', 'lmstudio', 'custom'). Omit to use the active provider configured in Co Settings.",
                 },
                 "fast": {
                     "type": "boolean",
@@ -3804,6 +4929,11 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional model override (inherits prior turn's model when omitted).",
                 },
+                "provider": {
+                    "type": "string",
+                    "enum": list(VALID_PROVIDERS),
+                    "description": "Optional provider profile override (inherits thread's provider when omitted).",
+                },
                 "fast": {
                     "type": "boolean",
                     "description": "Optional speed shorthand: true forces Fast mode (~2x speed); false forces Standard speed (1x quota).",
@@ -3893,6 +5023,10 @@ TOOLS: List[Dict[str, Any]] = [
                 },
                 "model": {
                     "type": "string",
+                },
+                "provider": {
+                    "type": "string",
+                    "enum": list(VALID_PROVIDERS),
                 },
                 "fast": {
                     "type": "boolean",
@@ -4093,7 +5227,7 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "codex_set_defaults",
         "title": "Co Update Defaults",
-        "description": "App-only helper persisting live default reasoning effort or model in ui_prefs.json.",
+        "description": "App-only helper persisting live default reasoning effort, model, or speed in ui_prefs.json.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -4113,6 +5247,59 @@ TOOLS: List[Dict[str, Any]] = [
         "_meta": {
             "ui": {"visibility": ["app"]},
         },
+    },
+    {
+        "name": "codex_get_settings",
+        "title": "Co Read Provider Settings",
+        "description": "App-only helper returning multi-provider presets, masked API key status, and runtime preferences.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_save_provider",
+        "title": "Co Save Provider Settings",
+        "description": "App-only helper saving provider configuration in ui_prefs.json and private API keys in 0600 provider_secrets.json.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider_id": {"type": "string", "enum": list(VALID_PROVIDERS)},
+                "set_active": {"type": "boolean"},
+                "name": {"type": "string"},
+                "base_url": {"type": "string"},
+                "model": {"type": "string"},
+                "effort": {"type": "string", "enum": list(VALID_EFFORTS)},
+                "requires_auth": {"type": "boolean"},
+                "api_key": {"type": "string"},
+                "clear_api_key": {"type": "boolean"},
+                "http_headers": {"type": "object"},
+                "query_params": {"type": "object"},
+                "default_speed": {"type": "string", "enum": list(VALID_SPEEDS)},
+                "max_jobs": {"type": "integer"},
+                "codex_bin": {"type": "string"},
+            },
+            "required": ["provider_id"],
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_test_provider",
+        "title": "Co Test Provider Connection",
+        "description": "App-only helper testing /v1/responses connectivity and credentials for a provider profile.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "provider_id": {"type": "string", "enum": list(VALID_PROVIDERS)},
+                "base_url": {"type": "string"},
+                "model": {"type": "string"},
+                "api_key": {"type": "string"},
+                "clear_api_key": {"type": "boolean"},
+                "requires_auth": {"type": "boolean"},
+                "http_headers": {"type": "object"},
+                "query_params": {"type": "object"},
+                "codex_bin": {"type": "string"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
     },
 ]
 
@@ -4136,8 +5323,17 @@ STRUCTURED_UI_TOOLS: Set[str] = {
     "codex_job_detail",
     "codex_session_detail",
     "codex_set_defaults",
+    "codex_get_settings",
+    "codex_save_provider",
+    "codex_test_provider",
     "codex_cancel",
     "codex_status",
+}
+
+APP_ONLY_TOOLS: Set[str] = {
+    t["name"]
+    for t in TOOLS
+    if ((t.get("_meta") or {}).get("ui") or {}).get("visibility") == ["app"]
 }
 
 TOOL_HANDLERS = {
@@ -4151,6 +5347,9 @@ TOOL_HANDLERS = {
     "codex_job_detail": handle_codex_job_detail,
     "codex_session_detail": handle_codex_session_detail,
     "codex_set_defaults": handle_codex_set_defaults,
+    "codex_get_settings": handle_codex_get_settings,
+    "codex_save_provider": handle_codex_save_provider,
+    "codex_test_provider": handle_codex_test_provider,
 }
 
 
@@ -4195,7 +5394,10 @@ def execute_tool_payload(params: Dict[str, Any], wait_ctx: Optional[RequestWaitC
     else:
         raise TypeError("Tool 'arguments' must be a JSON object")
 
-    handler = TOOL_HANDLERS.get(str(name or ""))
+    name_str = str(name or "")
+    if CLIENT_INITIALIZED and not CLIENT_SUPPORTS_MCP_UI and name_str in APP_ONLY_TOOLS:
+        raise KeyError(f"Tool '{name_str}' is restricted to MCP Apps UI clients")
+    handler = TOOL_HANDLERS.get(name_str)
     if handler is None:
         raise KeyError(f"Unknown tool: {name}")
 
@@ -4313,6 +5515,7 @@ def dispatch_async_batch(items: List[Any], started_mono: float) -> None:
         send_jsonrpc(responses)
 
 
+CLIENT_INITIALIZED: bool = False
 CLIENT_SUPPORTS_MCP_UI: bool = False
 
 
@@ -4323,15 +5526,14 @@ def _visible_tools_for_client() -> List[Dict[str, Any]]:
     # listed tools to the LLM; hide `visibility == ["app"]` helpers from `tools/list` on those clients.
     filtered: List[Dict[str, Any]] = []
     for t in TOOLS:
-        vis = ((t.get("_meta") or {}).get("ui") or {}).get("visibility")
-        if vis == ["app"]:
+        if t["name"] in APP_ONLY_TOOLS:
             continue
         filtered.append(t)
     return filtered
 
 
 def process_single_message(msg: Any, started_mono: float, allow_async_spawn: bool = True) -> Optional[Dict[str, Any]]:
-    global CLIENT_SUPPORTS_MCP_UI
+    global CLIENT_INITIALIZED, CLIENT_SUPPORTS_MCP_UI
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
         req_id = msg.get("id") if isinstance(msg, dict) and "id" in msg else None
         return make_error(req_id, -32600, "Invalid Request")
@@ -4367,6 +5569,7 @@ def process_single_message(msg: Any, started_mono: float, allow_async_spawn: boo
         negotiated = requested_ver if requested_ver in SUPPORTED_PROTOCOL_VERSIONS else FALLBACK_PROTOCOL_VERSION
         caps_in = params.get("capabilities") if isinstance(params.get("capabilities"), dict) else {}
         exts_in = caps_in.get("extensions") if isinstance(caps_in.get("extensions"), dict) else {}
+        CLIENT_INITIALIZED = True
         CLIENT_SUPPORTS_MCP_UI = bool(
             "io.modelcontextprotocol/ui" in exts_in or "com.google.antigravity/ui" in exts_in
         )
@@ -4440,6 +5643,8 @@ def process_single_message(msg: Any, started_mono: float, allow_async_spawn: boo
 
 
 def main() -> int:
+    global CLIENT_INITIALIZED
+    CLIENT_INITIALIZED = True
     tighten_existing_state_permissions()
     for raw_line in sys.stdin:
         line = raw_line.strip()

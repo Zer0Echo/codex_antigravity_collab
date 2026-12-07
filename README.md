@@ -5,7 +5,7 @@
 </p>
 
 > **Co [27]: Your independent second-opinion reasoning partner in Google Antigravity.**  
-> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **OpenAI Codex (GPT)** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a minimalist **Left Sidebar** & **Side Pane** Session Timeline Reader organized natively by Antigravity **Projects** and **Conversations** (`v1.9.0`).
+> **Gemini** acts as the Primary Orchestrator & Context Synthesizer; **Codex CLI** acts as the Invoked Specialist for Scientific Research, Deep Engineering, and Adversarial Review—now complete with a minimalist **Left Sidebar** & **Side Pane** Session Timeline Reader, native Antigravity **Projects** vs **Conversations** hierarchy, and a full **Provider & Runtime Settings Page (`⚙`)** supporting both ChatGPT subscriptions and custom API / local endpoints (**DeepSeek**, **OpenRouter**, **OpenAI API**, **Ollama**, **LM Studio**, and custom `/responses` gateways) (`v2.0.0`).
 
 ---
 
@@ -17,7 +17,8 @@
 4. **Session Timeline Reader (`Co` Left Sidebar & Side Pane MCP App)**:
    - Appears directly under **Plugins -> `Co`** in the Antigravity **Left Sidebar** (`global` entrypoint) and in the conversation **Side Pane** (`aux_pane` entrypoint), adhering to the open `io.modelcontextprotocol/ui` specification;
    - **Native Antigravity `Projects` vs `Conversations` Hierarchy**: Every Codex session binds deterministically to its owning Antigravity **Project** or standalone (`outside-of-project`) **Conversation** via `conversation_id` (`O(1)` at spawn, with read-only SQLite + earliest-appearance transcript resolution for legacy runs), organized into a two-section collapsible tree (**`PROJECTS`** and **`CONVERSATIONS`**) with origin chat subtitles and header breadcrumbs;
-   - Automatically groups multi-turn `codex_run` + `codex_reply` chains (`Turn 1 -> Turn 2 -> Turn 3`) into continuous conversation timelines with clean human-extracted titles (zero raw UUIDs or boilerplate headers), GFM Markdown rendering (`marked`) with clickable local file chips and `PROVEN` / `STATIC` pills, collapsible prompt & tool-check disclosures, instant `max` / `ultra` and **`⚡ Fast` / `Standard`** (`service_tier`) topbar toggles, and `+ New` background session launcher with an Antigravity Project quick-picker.
+   - Automatically groups multi-turn `codex_run` + `codex_reply` chains (`Turn 1 -> Turn 2 -> Turn 3`) into continuous conversation timelines with clean human-extracted titles (zero raw UUIDs or boilerplate headers), GFM Markdown rendering (`marked`) with clickable local file chips and `PROVEN` / `STATIC` pills, collapsible prompt & tool-check disclosures, instant `max` / `ultra` and **`⚡ Fast` / `Standard`** (`service_tier`) topbar toggles, and `+ New` background session launcher with an Antigravity Project & Provider quick-picker;
+   - **Full Provider & Runtime Settings Page (`⚙`) — Works With or Without a ChatGPT Subscription**: Built-in presets for **Codex Login** (ChatGPT Subscription), **DeepSeek** (`https://api.deepseek.com/v1`), **OpenRouter** (`https://openrouter.ai/api/v1`), **OpenAI Platform API** (`https://api.openai.com/v1`), **Ollama** (`http://localhost:11434/v1`), **LM Studio** (`http://localhost:1234/v1`), and **Custom URL** (`/responses`-compatible gateways such as LiteLLM or vLLM). Provider overrides run strictly isolated inside **Co** via runtime `-c` flags without ever modifying `~/.codex/config.toml` (with an optional 1-click key-free `config.toml` snippet exporter and live `/responses` **Test Connection** diagnostics).
 5. **Production-Hardened State & Security**:
    - Strict `0700` directory / `0600` file permissions and confined `job_id` path resolution under `~/.gemini/codex-collab-jobs/`;
    - Cross-process `fcntl.flock` locking with a monotonic state machine (`starting` -> `running` -> terminal) and read-only status snapshots;
@@ -54,11 +55,12 @@ User (Papers / Multimodal Figures / Large Codebase / Open Goal)
 
 ### Prerequisites
 1. [Google Antigravity](https://antigravity.google) and Python `>= 3.9`.
-2. OpenAI Codex CLI installed and authenticated:
+2. OpenAI Codex CLI installed (`>= 0.154.0`):
    ```bash
    npm install -g @openai/codex
-   codex login
    ```
+   - **With a ChatGPT Plus / Pro / Team subscription**: run `codex login`.
+   - **Without a subscription (DeepSeek, OpenRouter, OpenAI API key, Ollama, LM Studio, or Custom URL)**: no `codex login` needed—open **Co -> `⚙` Settings** inside Antigravity after installing to select your provider, set your `API Base URL` and model, save your API key privately, and click **Test Connection**.
 
 ### Install
 Clone directly into Antigravity's global plugins directory:
@@ -99,21 +101,32 @@ git -C ~/.gemini/config/plugins/codex-collab pull
 ```
 
 The bridge dynamically re-reads settings on every tool call (no MCP restart required), with precedence `.env` (`~/.gemini/codex-collab.env`) > `Co` UI Console preferences (`~/.gemini/codex-collab-jobs/ui_prefs.json`) > `mcp_config.json`:
-- `CODEX_DEFAULT_MODEL`: Default Codex model slug (currently `gpt-6.2-astra`; update this single line when newer flagship models ship).
-- `CODEX_DEFAULT_EFFORT`: Default reasoning depth (`low` | `medium` | `high` | `xhigh` | `max` | `ultra`; default `max`).
-- `CODEX_DEFAULT_SPEED` *(optional)*: Default speed tier (`inherit` | `standard` | `fast` | `ultrafast`; default `inherit`, which automatically detects and follows `service_tier` in `~/.codex/config.toml` and can be toggled live in the **Co** topbar).
+- `CODEX_PROVIDER` *(optional)*: Active model provider (`codex_login` | `deepseek` | `openrouter` | `openai_api` | `ollama` | `lmstudio` | `custom`; default `codex_login`, or configured visually in **Co -> `⚙` Settings**).
+- `CODEX_DEFAULT_MODEL`: Default model slug for `codex_login` (currently `gpt-6.2-astra`; each custom provider stores its own model slug in **Co -> `⚙` Settings**).
+- `CODEX_DEFAULT_EFFORT`: Default reasoning depth (`none` | `minimal` | `low` | `medium` | `high` | `xhigh` | `max` | `ultra`; default `max` on `codex_login`, automatically adapted to the provider's configured effort on third-party `/responses` endpoints).
+- `CODEX_DEFAULT_SPEED` *(optional)*: Default OpenAI speed tier (`inherit` | `standard` | `fast` | `ultrafast`; default `inherit`, which follows `service_tier` in `~/.codex/config.toml` on OpenAI providers and automatically clamps to `default` on non-OpenAI endpoints so `service_tier="priority"` never triggers `400` errors).
 - `CODEX_MAX_JOBS`: Rolling number of **completed** job directories retained under `~/.gemini/codex-collab-jobs/` (default `100`).
 - `CODEX_BIN` *(optional)*: Explicit path to `codex` if installed in a non-standard location.
 
-### 2. API Key Security (Never Commit Secrets to Git)
+### 2. Multi-Provider Setup & Private `0600` API Key Vault (Never Commit Secrets to Git)
 
-> **Important**: Because the plugin directory is a Git repository, **never place `CODEX_API_KEY` or `OPENAI_API_KEY` inside `mcp_config.json`**.
+> **Important**: Because the plugin directory is a Git repository, **never place API keys inside `mcp_config.json`**.
 
-For pay-per-token API billing (instead of interactive `codex login`), store credentials in the untracked private file `~/.gemini/codex-collab.env` (or gitignored `.env`):
+- **Visual Configuration in `Co` (`⚙` Settings)**:
+  1. Click **`Co`** in the Antigravity Left Sidebar, then click **`⚙`** (or the provider/model pill) in the top-right bar.
+  2. Pick a provider preset (**Codex Login**, **DeepSeek**, **OpenRouter**, **OpenAI API**, **Ollama**, **LM Studio**, or **Custom URL**), choose or enter a model slug (e.g., `deepseek-v4-pro`, `deepseek-flash`, `qwen3-coder`), and paste your API key if required.
+  3. Click **Test Connection** to verify live `/responses` connectivity and credentials, then click **Save & Use**.
+  - API keys saved in **Co** are stored strictly at `0600` in `~/.gemini/codex-collab-jobs/provider_secrets.json`, injected only into child process `env` (`CO_ACTIVE_PROVIDER_API_KEY`), never passed in CLI `-c` flags, and never echoed in plaintext to the UI or LLM (only masked previews such as `sk-••••7654` are shown).
+  - All provider overrides are passed dynamically via `-c model_provider=...` and `-c model_providers.<id>={...}` at spawn time—**your global `~/.codex/config.toml` is never modified** (an optional key-free TOML snippet is available at the bottom of Settings if you ever wish to copy it into `~/.codex/config.toml` yourself).
+
+- **Environment / Dotenv Fallback (`~/.gemini/codex-collab.env`)**:
+  Alternatively, store provider API keys in `~/.gemini/codex-collab.env` (`0600`), which **Co** automatically detects (`DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `CODEX_API_KEY`, `CUSTOM_LLM_API_KEY`):
 
 ```bash
 install -m 600 /dev/null ~/.gemini/codex-collab.env
 cat > ~/.gemini/codex-collab.env <<'EOF'
+DEEPSEEK_API_KEY=sk-...
+OPENROUTER_API_KEY=sk-or-...
 CODEX_API_KEY=sk-...
 EOF
 ```
@@ -124,9 +137,9 @@ EOF
 
 | Tool | Purpose | Key Behavior |
 | :--- | :--- | :--- |
-| `codex_run` | Start a new task (`codex exec`) | Defaults to `read-only` + hot-reloaded model/effort/speed; supports `fast=true/false` (`speed='standard'\|'fast'\|'ultrafast'`), `worktree=true`, multimodal `images`, `output_schema`, `request_id` idempotency, and `wait_seconds=0` async launch. |
-| `codex_reply` | Multi-turn follow-up (`codex exec resume`) | Resumes `thread_id` while preserving its recorded directory / managed worktree / speed tier; serializes concurrent replies and tracks `turn_index` in `threads.json`. |
-| `codex_review` | Adversarial read-only code review | Strict argument allowlist; supports `uncommitted`, `base` (`git merge-base` parity), `commit`, or `custom` scopes plus `fast`/`speed` and custom focus prompts; defaults to `ephemeral=true`. |
+| `codex_run` | Start a new task (`codex exec`) | Defaults to `read-only` + hot-reloaded active `provider`/model/effort/speed; supports per-call `provider` (`codex_login`\|`deepseek`\|`openrouter`\|`openai_api`\|`ollama`\|`lmstudio`\|`custom`), `fast=true/false` (`speed`), `worktree=true`, multimodal `images`, `output_schema`, `request_id` idempotency, and `wait_seconds=0` async launch. |
+| `codex_reply` | Multi-turn follow-up (`codex exec resume`) | Resumes `thread_id` while automatically inheriting its recorded `provider`, model, effort, directory / managed worktree, and speed tier; serializes concurrent replies and tracks `turn_index` in `threads.json`. |
+| `codex_review` | Adversarial read-only code review | Strict argument allowlist; supports `uncommitted`, `base` (`git merge-base` parity), `commit`, or `custom` scopes plus `provider`, `fast`/`speed`, and custom focus prompts; defaults to `ephemeral=true`. |
 | `codex_wait` | Wait on a background job | Monotonic timeout budget (up to `150s` per call) with early wakeup on MCP `notifications/cancelled`. |
 | `codex_status` | Inspect progress or list jobs | Read-only live JSONL event summary for a `job_id`, or fast metadata listing when `job_id` is omitted. |
 | `codex_cancel` | Cancel a running job | Idempotent no-op on finished jobs; verified process-group `SIGTERM` -> `SIGKILL` termination on active jobs. |
@@ -170,7 +183,7 @@ Following the **`Builder != Referee`** principle (cross-model-family independent
 
 ```text
 codex-collab/
-├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v1.9.0)
+├── plugin.json                                 # Antigravity plugin manifest ("Co (Codex Collab)", v2.0.0)
 ├── mcp_config.json                             # MCP server & live model/effort defaults
 ├── assets/
 │   └── logo.svg                                # Periodic Table [27 Co] vector icon (light & dark themes)

@@ -18,12 +18,12 @@ Delegate to Codex when one or more of the following apply:
 
 Handle directly without delegating: routine codebase exploration, file reading, multimodal document digestion, simple edits/refactoring, formatting, or general Q&A.
 
-## Model & Reasoning Effort Policy
+## Provider, Model & Reasoning Effort Policy
 
-- **Default Model**: Always use the strongest model configured via `CODEX_DEFAULT_MODEL` (currently **`gpt-6.2-astra`**). Do not downgrade unless the user explicitly asks for faster/lighter execution.
-- **Default Effort (`max`)**: Use `effort="max"` for tasks prioritizing maximum single-thread reasoning depth (mathematical derivations, theorem/proof verification, falsification critique, numerical stability, stubborn bug root-causing, and adversarial code review).
+- **Active Provider & Default Model**: Omit `provider` and `model` by default so calls follow the user's active profile in **Co -> `⚙` Settings** (`codex_login` with `gpt-6.2-astra` by default, or user-configured `deepseek`, `openrouter`, `openai_api`, `ollama`, `lmstudio`, or `custom` endpoints). Pass `provider="<id>"` only when the user explicitly requests a specific provider for a call.
+- **Default Effort (`max`)**: Use `effort="max"` for tasks prioritizing maximum single-thread reasoning depth (mathematical derivations, theorem/proof verification, falsification critique, numerical stability, stubborn bug root-causing, and adversarial code review); the bridge automatically adapts `max`/`ultra` to the provider's configured effort (`high` or `none`) when a third-party `/responses` provider is active.
 - **Multi-Task Collaboration (`ultra`)**: Use `effort="ultra"` (maximum reasoning with automatic task delegation inside Codex) when a task spans multiple files/subsystems, requires broad architectural synthesis, or benefits from Codex internally decomposing and delegating parallel subtasks.
-- **Speed Tier (`fast` / `speed`)**: Omit `fast` / `speed` by default so calls follow the user's `~/.codex/config.toml` and **Co** topbar speed toggle (`CODEX_DEFAULT_SPEED`). Pass `fast=true` (`service_tier="priority"`, ~2x speed) or `speed="ultrafast"` when the user asks for accelerated execution, or `fast=false` (`service_tier="default"`, 1x quota) when conserving usage quota on non-urgent background runs.
+- **Speed Tier (`fast` / `speed`)**: Omit `fast` / `speed` by default so calls follow the user's `~/.codex/config.toml` and **Co** topbar speed toggle (`CODEX_DEFAULT_SPEED`, automatically clamped to `default` on non-OpenAI providers). Pass `fast=true` (`service_tier="priority"`, ~2x speed) or `speed="ultrafast"` when the user asks for accelerated execution, or `fast=false` (`service_tier="default"`, 1x quota) when conserving usage quota on non-urgent background runs.
 
 ## Session Management Policy
 

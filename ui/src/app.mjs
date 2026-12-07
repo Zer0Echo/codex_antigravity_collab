@@ -6,8 +6,17 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { Marked } from "marked";
 
-const APP_VERSION = "1.9.0";
-const EFFORT_CHOICES = ["max", "ultra", "xhigh", "high", "medium", "low"];
+const APP_VERSION = "2.0.0";
+const EFFORT_CHOICES = [
+  "max",
+  "ultra",
+  "xhigh",
+  "high",
+  "medium",
+  "low",
+  "minimal",
+  "none",
+];
 
 function formatSpeedLabel(sp) {
   if (sp === "ultrafast") return "Ultrafast";
@@ -16,17 +25,103 @@ function formatSpeedLabel(sp) {
   return "";
 }
 
+const SECRET_KV_SUBSTRINGS = [
+  "authorization",
+  "cookie",
+  "api-key",
+  "api_key",
+  "apikey",
+  "token",
+  "secret",
+  "password",
+  "passwd",
+  "private-key",
+  "private_key",
+];
+
+function isForbiddenSecretKvKey(key) {
+  const kl = String(key || "").trim().toLowerCase();
+  if (["key", "auth", "sig", "signature", "credential", "credentials"].includes(kl)) {
+    return true;
+  }
+  return SECRET_KV_SUBSTRINGS.some((sub) => kl.includes(sub));
+}
+
+function kvMapToLines(obj, sep = ": ") {
+  if (!obj || typeof obj !== "object") return "";
+  return Object.entries(obj)
+    .filter(([k]) => !isForbiddenSecretKvKey(k))
+    .map(([k, v]) => `${k}${sep}${v}`)
+    .join("\n");
+}
+
+function parseLinesToKvMap(text, sepChar, { rejectSecrets = true } = {}) {
+  const out = {};
+  const lines = String(text || "")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const ln of lines) {
+    const idx = ln.indexOf(sepChar);
+    if (idx <= 0) {
+      throw new Error(`Invalid format "${ln}" (expected key${sepChar}value)`);
+    }
+    const k = ln.slice(0, idx).trim();
+    const v = ln.slice(idx + 1).trim();
+    if (k) {
+      if (rejectSecrets && isForbiddenSecretKvKey(k)) {
+        throw new Error(`Do not place secret/credential field "${k}" here; use the private API Key field instead`);
+      }
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 const state = {
   connected: false,
   hostCaps: {},
+  activeView: "sessions", // "sessions" | "settings"
   engine: {
     codex_version: "",
+    active_provider: "codex_login",
+    active_provider_label: "Codex Login",
+    supports_fast_tier: true,
+    auth_ready: true,
     default_model: "gpt-6.2-astra",
     default_effort: "max",
     default_speed: "inherit",
     codex_config_speed: "standard",
     effective_speed: "standard",
+    max_jobs: 100,
   },
+  settings: {
+    active_provider: "codex_login",
+    provider_order: [
+      "codex_login",
+      "deepseek",
+      "openrouter",
+      "openai_api",
+      "ollama",
+      "lmstudio",
+      "custom",
+    ],
+    providers: {},
+    default_speed: "inherit",
+    codex_config_speed: "standard",
+    max_jobs: 100,
+    custom_codex_bin: "",
+  },
+  editingProviderId: "codex_login",
+  settingsLoaded: false,
+  settingsDirty: false,
+  settingsDraftSeq: 0,
+  settingsDraft: null,
+  settingsAdvancedOpen: false,
+  settingsTomlOpen: false,
+  testingConnection: false,
+  savingSettings: false,
+  testResult: null, // { ok, message, detail }
   inventory: {
     total_sessions: 0,
     total_retained_jobs: 0,
@@ -48,7 +143,6 @@ const state = {
   refreshInFlight: false,
   mobileDetailOpen: false,
   launchModalOpen: false,
-  modelModalOpen: false,
 };
 
 const app = new App({ name: "Co", version: APP_VERSION }, {});
@@ -272,6 +366,16 @@ function ingestDashboardPayload(payload, opts = {}) {
   const userSwitchedMidFlight = epochAtReq !== state.selectionEpoch;
 
   if (payload.engine) state.engine = { ...state.engine, ...payload.engine };
+  let refreshSettingsView = false;
+  if (payload.settings && typeof payload.settings === "object") {
+    const firstSettingsArrival = !state.settingsLoaded;
+    state.settingsLoaded = true;
+    state.settings = { ...state.settings, ...payload.settings };
+    if (!state.settingsDraft || (firstSettingsArrival && !state.settingsDirty)) {
+      loadDraftForProvider(state.settings.active_provider || "codex_login");
+      refreshSettingsView = state.activeView === "settings";
+    }
+  }
   if (payload.inventory) state.inventory = { ...state.inventory, ...payload.inventory };
   if (Array.isArray(payload.known_projects)) {
     state.knownProjects = payload.known_projects;
@@ -351,6 +455,7 @@ function ingestDashboardPayload(payload, opts = {}) {
   }
 
   renderApp();
+  if (refreshSettingsView) renderSettings();
 
   if (state.selectedSessionId) {
     const summary = state.sessions.find((s) => s.session_id === state.selectedSessionId);
@@ -458,15 +563,266 @@ async function handleSetDefaults(updates) {
       showToast(data?.error || "Could not save setting", "err");
     } else {
       if (data?.engine) state.engine = { ...state.engine, ...data.engine };
+      if (data?.settings) {
+        state.settings = { ...state.settings, ...data.settings };
+        if (state.settingsDraft) {
+          if (
+            updates.default_effort &&
+            state.settingsDraft.provider_id === state.settings.active_provider
+          ) {
+            state.settingsDraft.effort = updates.default_effort;
+          }
+          if (updates.default_speed) {
+            state.settingsDraft.default_speed = updates.default_speed;
+          }
+        }
+      }
       const speedNote = formatSpeedLabel(state.engine.effective_speed) || "Standard";
       showToast(
         `Defaults: ${state.engine.default_model} · ${state.engine.default_effort} · ${speedNote}`,
         "ok"
       );
       renderTopbar();
+      if (state.activeView === "settings") renderSettings();
     }
   } catch (err) {
     showToast(`Save error: ${err.message || err}`, "err");
+  }
+}
+
+function loadDraftForProvider(providerId) {
+  const pid = providerId || state.settings.active_provider || "codex_login";
+  const prof = (state.settings.providers && state.settings.providers[pid]) || {};
+  state.editingProviderId = pid;
+  state.settingsDirty = false;
+  state.settingsDraftSeq += 1;
+  state.testResult = null;
+  state.settingsDraft = {
+    provider_id: pid,
+    name: prof.name || prof.label || pid,
+    base_url: prof.base_url || "",
+    model: prof.model || "",
+    effort: prof.effort || "high",
+    requires_auth: Boolean(prof.requires_auth),
+    api_key: "",
+    headers_text: kvMapToLines(prof.http_headers, ": "),
+    qparams_text: kvMapToLines(prof.query_params, "="),
+    default_speed: state.settings.default_speed || "inherit",
+    max_jobs: state.settings.max_jobs || 100,
+    codex_bin: state.settings.custom_codex_bin || "",
+  };
+  if (
+    (prof.http_headers && Object.keys(prof.http_headers).length > 0) ||
+    (prof.query_params && Object.keys(prof.query_params).length > 0)
+  ) {
+    state.settingsAdvancedOpen = true;
+  }
+}
+
+function syncSettingsDraftFromDom() {
+  const form = document.getElementById("form-provider-settings");
+  if (!form || !state.settingsDraft) return;
+  const val = (sel) => {
+    const el = form.querySelector(sel);
+    return el ? el.value : undefined;
+  };
+  const nameV = val('[name="name"]');
+  if (nameV !== undefined) state.settingsDraft.name = nameV;
+  const urlV = val('[name="base_url"]');
+  if (urlV !== undefined) state.settingsDraft.base_url = urlV;
+  const modV = val('[name="model"]');
+  if (modV !== undefined) state.settingsDraft.model = modV;
+  const effV = val('[name="effort"]');
+  if (effV !== undefined) state.settingsDraft.effort = effV;
+  const keyV = val('[name="api_key"]');
+  if (keyV !== undefined) state.settingsDraft.api_key = keyV;
+  const reqEl = form.querySelector('[name="requires_auth"]');
+  if (reqEl) state.settingsDraft.requires_auth = Boolean(reqEl.checked);
+  const hdrV = val('[name="headers_text"]');
+  if (hdrV !== undefined) state.settingsDraft.headers_text = hdrV;
+  const qpV = val('[name="qparams_text"]');
+  if (qpV !== undefined) state.settingsDraft.qparams_text = qpV;
+  const spV = val('[name="default_speed"]');
+  if (spV !== undefined) state.settingsDraft.default_speed = spV;
+  const mjV = val('[name="max_jobs"]');
+  if (mjV !== undefined) state.settingsDraft.max_jobs = mjV;
+  const cbV = val('[name="codex_bin"]');
+  if (cbV !== undefined) state.settingsDraft.codex_bin = cbV;
+}
+
+async function handleSaveProviderSettings({ setActive = true } = {}) {
+  if (!state.connected || state.savingSettings) return;
+  syncSettingsDraftFromDom();
+  const d = state.settingsDraft;
+  if (!d) return;
+  const reqPid = d.provider_id;
+  const reqSeq = state.settingsDraftSeq;
+
+  let httpHeaders = {};
+  let queryParams = {};
+  try {
+    httpHeaders = parseLinesToKvMap(d.headers_text, ":");
+    queryParams = parseLinesToKvMap(d.qparams_text, "=");
+  } catch (parseErr) {
+    showToast(parseErr.message || String(parseErr), "err");
+    return;
+  }
+
+  state.savingSettings = true;
+  renderSettings();
+  try {
+    const args = {
+      provider_id: reqPid,
+      set_active: Boolean(setActive),
+      name: d.name.trim(),
+      model: d.model.trim(),
+      effort: d.effort,
+      requires_auth: Boolean(d.requires_auth),
+      http_headers: httpHeaders,
+      query_params: queryParams,
+      default_speed: d.default_speed,
+      max_jobs: Math.max(1, Math.min(100000, Number(d.max_jobs) || 100)),
+      codex_bin: d.codex_bin.trim(),
+    };
+    if (reqPid !== "codex_login") {
+      args.base_url = d.base_url.trim();
+    }
+    if (reqPid !== "codex_login" && d.api_key && d.api_key.trim()) {
+      args.api_key = d.api_key.trim();
+    }
+
+    const res = await app.callServerTool({
+      name: "codex_save_provider",
+      arguments: args,
+    });
+    const data = parseToolPayload(res);
+    if (res?.isError || data?.error) {
+      showToast(data?.error || "Could not save settings", "err");
+    } else {
+      if (data?.engine) state.engine = { ...state.engine, ...data.engine };
+      if (data?.settings) state.settings = { ...state.settings, ...data.settings };
+      if (state.editingProviderId === reqPid && state.settingsDraftSeq === reqSeq) {
+        loadDraftForProvider(reqPid);
+      }
+      showToast(
+        setActive
+          ? `Active provider: ${state.engine.active_provider_label} · ${state.engine.default_model}`
+          : "Saved provider settings",
+        "ok"
+      );
+      renderTopbar();
+    }
+  } catch (err) {
+    showToast(`Save error: ${err.message || err}`, "err");
+  } finally {
+    state.savingSettings = false;
+    renderSettings();
+  }
+}
+
+async function handleClearSavedApiKey() {
+  if (!state.connected || state.savingSettings) return;
+  syncSettingsDraftFromDom();
+  const reqPid = state.editingProviderId;
+  if (!reqPid || reqPid === "codex_login") return;
+
+  state.savingSettings = true;
+  renderSettings();
+  try {
+    const res = await app.callServerTool({
+      name: "codex_save_provider",
+      arguments: {
+        provider_id: reqPid,
+        set_active: false,
+        clear_api_key: true,
+      },
+    });
+    const data = parseToolPayload(res);
+    if (res?.isError || data?.error) {
+      showToast(data?.error || "Could not clear saved API key", "err");
+    } else {
+      if (data?.engine) state.engine = { ...state.engine, ...data.engine };
+      if (data?.settings) state.settings = { ...state.settings, ...data.settings };
+      state.testResult = null;
+      showToast("Cleared saved API key", "ok");
+      renderTopbar();
+    }
+  } catch (err) {
+    showToast(`Clear error: ${err.message || err}`, "err");
+  } finally {
+    state.savingSettings = false;
+    renderSettings();
+  }
+}
+
+async function handleTestProviderConnection() {
+  if (!state.connected || state.testingConnection) return;
+  syncSettingsDraftFromDom();
+  const d = state.settingsDraft;
+  if (!d) return;
+  const reqPid = d.provider_id;
+  const reqSeq = state.settingsDraftSeq;
+
+  let httpHeaders = {};
+  let queryParams = {};
+  try {
+    httpHeaders = parseLinesToKvMap(d.headers_text, ":");
+    queryParams = parseLinesToKvMap(d.qparams_text, "=");
+  } catch (parseErr) {
+    state.testResult = { ok: false, message: parseErr.message || String(parseErr), detail: "" };
+    renderSettings();
+    return;
+  }
+
+  state.testingConnection = true;
+  state.testResult = null;
+  renderSettings();
+  try {
+    const args = {
+      provider_id: reqPid,
+      model: d.model.trim(),
+      requires_auth: Boolean(d.requires_auth),
+      http_headers: httpHeaders,
+      query_params: queryParams,
+      codex_bin: d.codex_bin.trim(),
+    };
+    if (reqPid !== "codex_login") {
+      args.base_url = d.base_url.trim();
+    }
+    if (reqPid !== "codex_login" && d.api_key && d.api_key.trim()) {
+      args.api_key = d.api_key.trim();
+    }
+    const res = await app.callServerTool({
+      name: "codex_test_provider",
+      arguments: args,
+    });
+    const data = parseToolPayload(res);
+    if (state.editingProviderId === reqPid && state.settingsDraftSeq === reqSeq) {
+      if (res?.isError || data?.error) {
+        state.testResult = {
+          ok: false,
+          message: data?.error || "Connection check failed",
+          detail: "",
+        };
+      } else if (data) {
+        state.testResult = {
+          ok: Boolean(data.ok),
+          message: data.message || (data.ok ? "Connected" : "Connection failed"),
+          detail: data.detail || "",
+        };
+      }
+    }
+  } catch (err) {
+    if (state.editingProviderId === reqPid && state.settingsDraftSeq === reqSeq) {
+      state.testResult = {
+        ok: false,
+        message: `Test error: ${err.message || err}`,
+        detail: "",
+      };
+    }
+  } finally {
+    state.testingConnection = false;
+    renderSettings();
   }
 }
 
@@ -476,14 +832,23 @@ async function handleLaunchTask(formValues) {
     let res;
     const explicitSpeed =
       formValues.speed && formValues.speed !== "default_pref" ? formValues.speed : undefined;
+    const explicitProvider =
+      formValues.provider && formValues.provider !== "active_pref"
+        ? formValues.provider
+        : undefined;
+    const explicitEffort =
+      formValues.effort && formValues.effort !== "provider_pref"
+        ? formValues.effort
+        : undefined;
     if (formValues.kind === "review") {
       const args = {
         cwd: formValues.cwd,
         scope: formValues.scope || "uncommitted",
-        effort: formValues.effort,
         ephemeral: true,
         wait_seconds: 0,
       };
+      if (explicitEffort) args.effort = explicitEffort;
+      if (explicitProvider) args.provider = explicitProvider;
       if (explicitSpeed) args.speed = explicitSpeed;
       if (formValues.scope === "base" && formValues.base_branch) {
         args.base_branch = formValues.base_branch;
@@ -495,10 +860,11 @@ async function handleLaunchTask(formValues) {
         cwd: formValues.cwd || undefined,
         prompt: formValues.prompt,
         sandbox: "read-only",
-        effort: formValues.effort,
         ephemeral: false,
         wait_seconds: 0,
       };
+      if (explicitEffort) runArgs.effort = explicitEffort;
+      if (explicitProvider) runArgs.provider = explicitProvider;
       if (explicitSpeed) runArgs.speed = explicitSpeed;
       res = await app.callServerTool({
         name: "codex_run",
@@ -682,6 +1048,15 @@ function buildTopbarHtml() {
       ? `Speed: Auto (~/.codex/config.toml: ${formatSpeedLabel(cfgSpeed) || "Standard"}) — click to toggle`
       : `Speed: ${formatSpeedLabel(effSpeed)} — click to toggle Fast / Standard`;
 
+  const supportsFast = state.engine.supports_fast_tier !== false;
+  const activeProv = state.engine.active_provider || "codex_login";
+  const activeProvLabel = state.engine.active_provider_label || "Codex Login";
+  const modelPillText =
+    activeProv === "codex_login"
+      ? state.engine.default_model || "gpt-6.2-astra"
+      : `${activeProvLabel} · ${state.engine.default_model || "model"}`;
+  const authWarn = state.engine.auth_ready === false;
+
   return `
     <div class="top-left">
       <div class="co-badge" aria-hidden="true">
@@ -708,17 +1083,39 @@ function buildTopbarHtml() {
           .join("")}
       </div>
 
+      ${
+        supportsFast
+          ? `<button
+              type="button"
+              class="speed-pill ${isFastOn ? "speed-pill-active" : ""}"
+              id="btn-toggle-fast"
+              title="${escapeHtml(speedTooltip)}"
+            >
+              ${escapeHtml(speedBtnLabel)}
+            </button>`
+          : ""
+      }
+
       <button
         type="button"
-        class="speed-pill ${isFastOn ? "speed-pill-active" : ""}"
-        id="btn-toggle-fast"
-        title="${escapeHtml(speedTooltip)}"
+        class="quiet-pill ${authWarn ? "quiet-pill-warn" : ""}"
+        id="btn-open-settings-pill"
+        title="${
+          authWarn
+            ? "API key missing — click to configure provider in Settings"
+            : "Configure provider, API Base URL, model & credentials"
+        }"
       >
-        ${escapeHtml(speedBtnLabel)}
+        ${authWarn ? "⚠ " : ""}${escapeHtml(modelPillText)}
       </button>
 
-      <button type="button" class="quiet-pill" id="btn-edit-model" title="Change default model & speed tier">
-        ${escapeHtml(state.engine.default_model || "gpt-6.2-astra")}
+      <button
+        type="button"
+        class="icon-btn ${state.activeView === "settings" ? "icon-btn-active" : ""}"
+        id="btn-toggle-settings"
+        title="Provider &amp; Runtime Settings"
+      >
+        ⚙
       </button>
 
       <button type="button" class="icon-btn" id="btn-refresh" title="Refresh">
@@ -1250,6 +1647,461 @@ function buildReaderHtml() {
   `;
 }
 
+function buildLiveTomlSnippet(prof, d) {
+  const pid = (d && d.provider_id) || (prof && prof.provider_id) || "codex_login";
+  const q = (v) => JSON.stringify(String(v ?? ""));
+  const mod = (d && d.model && d.model.trim()) || prof.model || (pid === "codex_login" ? "gpt-6.2-astra" : "<your-model-slug>");
+  const eff = (d && d.effort) || prof.effort || (pid === "codex_login" ? "max" : "high");
+  if (pid === "codex_login") {
+    return `# ~/.codex/config.toml (Native Codex Login)\nmodel = ${q(mod)}\nmodel_reasoning_effort = ${q(eff)}\n`;
+  }
+  const secId = prof.codex_key || `co_${pid}`;
+  const dispName = (d && d.name && d.name.trim()) || prof.name || prof.label || pid;
+  const baseUrl = ((d && d.base_url && d.base_url.trim()) || prof.base_url || "").replace(/\/+$/, "");
+  const reqAuth = d ? Boolean(d.requires_auth) : Boolean(prof.requires_auth);
+  let hdrs = prof.http_headers || {};
+  let qps = prof.query_params || {};
+  if (d) {
+    try {
+      hdrs = parseLinesToKvMap(d.headers_text, ":", { rejectSecrets: false });
+    } catch (_) {}
+    try {
+      qps = parseLinesToKvMap(d.qparams_text, "=", { rejectSecrets: false });
+    } catch (_) {}
+  }
+  const lines = [
+    `# Optional ~/.codex/config.toml snippet for ${dispName}`,
+    "# (Co already injects this dynamically at runtime without modifying your global config.toml)",
+    `model = ${q(mod)}`,
+    `model_provider = ${q(secId)}`,
+    `model_reasoning_effort = ${q(eff)}`,
+    "",
+    `[model_providers.${secId}]`,
+    `name = ${q(dispName)}`,
+    `base_url = ${q(baseUrl)}`,
+    'wire_api = "responses"',
+  ];
+  if (reqAuth || prof.has_saved_key || prof.env_key_detected || (d && d.api_key && d.api_key.trim())) {
+    lines.push(`env_key = ${q(prof.export_env_key || "API_KEY")}`);
+  } else {
+    lines.push("requires_openai_auth = false");
+  }
+  const hdrEntries = Object.entries(hdrs || {}).filter(([k]) => !isForbiddenSecretKvKey(k));
+  if (hdrEntries.length > 0) {
+    lines.push(`http_headers = { ${hdrEntries.map(([k, v]) => `${q(k)} = ${q(v)}`).join(", ")} }`);
+  }
+  const qpEntries = Object.entries(qps || {}).filter(([k]) => !isForbiddenSecretKvKey(k));
+  if (qpEntries.length > 0) {
+    lines.push(`query_params = { ${qpEntries.map(([k, v]) => `${q(k)} = ${q(v)}`).join(", ")} }`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+function buildSettingsHtml() {
+  const order = Array.isArray(state.settings.provider_order)
+    ? state.settings.provider_order
+    : [
+        "codex_login",
+        "deepseek",
+        "openrouter",
+        "openai_api",
+        "ollama",
+        "lmstudio",
+        "custom",
+      ];
+  const providers = state.settings.providers || {};
+  const activePid = state.settings.active_provider || "codex_login";
+  if (!state.settingsDraft) {
+    loadDraftForProvider(activePid);
+  }
+  const pid = state.editingProviderId || activePid;
+  const prof = providers[pid] || {
+    provider_id: pid,
+    label: pid,
+    name: pid,
+    subtitle: "",
+    suggested_models: [],
+    export_env_key: "API_KEY",
+  };
+  const d = state.settingsDraft;
+  const isEditingActive = pid === activePid;
+  const isCodexLogin = pid === "codex_login";
+  const cfgSpeedLabel =
+    formatSpeedLabel(state.settings.codex_config_speed) || "Standard";
+
+  let keyStatusBadge = "";
+  if (!isCodexLogin) {
+    if (prof.has_saved_key) {
+      keyStatusBadge = `<span class="key-badge key-badge-ok">Saved (${escapeHtml(
+        prof.masked_key
+      )})</span>`;
+    } else if (prof.env_key_detected) {
+      keyStatusBadge = `<span class="key-badge key-badge-ok">From $${escapeHtml(
+        prof.env_key_detected
+      )} (${escapeHtml(prof.masked_key)})</span>`;
+    } else if (!d.requires_auth) {
+      keyStatusBadge = `<span class="key-badge">Optional (no auth required)</span>`;
+    } else {
+      keyStatusBadge = `<span class="key-badge key-badge-warn">API key required</span>`;
+    }
+  }
+
+  const suggestedChips = Array.isArray(prof.suggested_models)
+    ? prof.suggested_models
+    : [];
+
+  return `
+    <div class="settings-scroll" id="settings-scroll">
+      <div class="settings-column">
+        <header class="settings-head">
+          <div>
+            <h1 class="settings-title">Provider &amp; Runtime Settings</h1>
+            <p class="settings-sub">
+              Use Co with a ChatGPT subscription, DeepSeek, OpenRouter, OpenAI API key, or local Ollama / LM Studio.
+              Overrides run isolated inside Co via <code>-c</code> flags without modifying <code>~/.codex/config.toml</code>.
+            </p>
+          </div>
+          <button type="button" class="quiet-btn" id="btn-close-settings">&larr; Back to Sessions</button>
+        </header>
+
+        <section class="settings-card">
+          <div class="settings-card-title">1. Choose Model Provider</div>
+          <div class="provider-grid">
+            ${order
+              .map((k) => {
+                const p = providers[k] || { label: k, subtitle: "" };
+                const selected = k === pid;
+                const active = k === activePid;
+                return `
+                  <button
+                    type="button"
+                    class="provider-tile ${selected ? "provider-tile-selected" : ""}"
+                    data-select-provider="${escapeHtml(k)}"
+                  >
+                    <div class="provider-tile-top">
+                      <span class="provider-tile-name">${escapeHtml(p.label || k)}</span>
+                      ${
+                        active
+                          ? '<span class="provider-active-pill">Active</span>'
+                          : ""
+                      }
+                    </div>
+                    <div class="provider-tile-sub">${escapeHtml(p.subtitle || "")}</div>
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>
+        </section>
+
+        <form class="settings-card" id="form-provider-settings">
+          <div class="settings-card-head">
+            <div class="settings-card-title">
+              2. Configure ${escapeHtml(prof.label || pid)}
+              ${
+                isEditingActive
+                  ? '<span class="provider-active-pill">Currently Active</span>'
+                  : ""
+              }
+            </div>
+            <span class="subtle-meta">Wire protocol: <code>/responses</code></span>
+          </div>
+
+          ${
+            isCodexLogin
+              ? `
+                <div class="info-callout">
+                  Uses your native Codex CLI login (<code>codex login</code>) and <code>~/.codex/config.toml</code>.
+                  No separate API key is needed if you have a ChatGPT subscription.
+                </div>
+              `
+              : ""
+          }
+
+          ${
+            pid === "custom"
+              ? `
+                <label class="field">
+                  <span>Provider Display Name</span>
+                  <input
+                    type="text"
+                    name="name"
+                    value="${escapeHtml(d.name)}"
+                    placeholder="My Gateway / LiteLLM"
+                    required
+                  />
+                </label>
+              `
+              : `<input type="hidden" name="name" value="${escapeHtml(d.name)}" />`
+          }
+
+          ${
+            !isCodexLogin
+              ? `
+                <label class="field">
+                  <span>API Base URL <small class="field-hint">(Codex calls <code>&lt;Base URL&gt;/responses</code>)</small></span>
+                  <input
+                    type="url"
+                    name="base_url"
+                    value="${escapeHtml(d.base_url)}"
+                    placeholder="https://api.deepseek.com/v1"
+                    required
+                  />
+                </label>
+              `
+              : ""
+          }
+
+          <div class="field-row">
+            <label class="field">
+              <span>Default Model</span>
+              <input
+                type="text"
+                name="model"
+                id="settings-model-input"
+                value="${escapeHtml(d.model)}"
+                placeholder="${escapeHtml(
+                  suggestedChips[0] || "model-slug"
+                )}"
+                required
+              />
+            </label>
+
+            <label class="field">
+              <span>Default Reasoning Effort</span>
+              <select name="effort">
+                ${EFFORT_CHOICES.map(
+                  (ef) =>
+                    `<option value="${ef}" ${d.effort === ef ? "selected" : ""}>${
+                      ef === "none" ? "none (omit reasoning)" : ef
+                    }</option>`
+                ).join("")}
+              </select>
+            </label>
+          </div>
+
+          ${
+            suggestedChips.length > 0
+              ? `
+                <div class="model-chips-row">
+                  <span class="subtle-meta">Presets:</span>
+                  ${suggestedChips
+                    .map(
+                      (m) =>
+                        `<button type="button" class="model-chip ${
+                          d.model === m ? "model-chip-on" : ""
+                        }" data-pick-model="${escapeHtml(m)}">${escapeHtml(
+                          m
+                        )}</button>`
+                    )
+                    .join("")}
+                </div>
+              `
+              : ""
+          }
+
+          ${
+            !isCodexLogin
+              ? `
+                <div class="field">
+                  <div class="field-label-bar">
+                    <span>API Key <small class="field-hint">(stored privately at <code>0600</code> in <code>~/.gemini/codex-collab-jobs/</code>)</small></span>
+                    <div class="field-label-actions">
+                      ${keyStatusBadge}
+                      ${
+                        prof.has_saved_key
+                          ? '<button type="button" class="link-btn" id="btn-clear-api-key">Clear saved key</button>'
+                          : ""
+                      }
+                    </div>
+                  </div>
+                  <input
+                    type="password"
+                    name="api_key"
+                    autocomplete="off"
+                    spellcheck="false"
+                    value="${escapeHtml(d.api_key)}"
+                    placeholder="${escapeHtml(
+                      prof.has_saved_key
+                        ? `Saved ${prof.masked_key} — leave blank to keep current key`
+                        : prof.env_key_detected
+                        ? `Using $${prof.env_key_detected} (${prof.masked_key}) — paste here to override`
+                        : d.requires_auth
+                        ? `Paste ${prof.label || "provider"} API key (sk-...)`
+                        : "Optional API key (leave blank for local servers without auth)"
+                    )}"
+                  />
+                </div>
+
+                ${
+                  ["ollama", "lmstudio", "custom"].includes(pid)
+                    ? `
+                      <label class="checkbox-row">
+                        <input type="checkbox" name="requires_auth" ${
+                          d.requires_auth ? "checked" : ""
+                        } />
+                        <span>Endpoint requires an API key</span>
+                      </label>
+                    `
+                    : `<input type="checkbox" name="requires_auth" checked style="display:none;" />`
+                }
+
+                <div class="disclosure-box">
+                  <button type="button" class="trace-toggle" id="btn-toggle-adv-settings">
+                    <span class="trace-arrow">${state.settingsAdvancedOpen ? "▾" : "▸"}</span>
+                    <span>Advanced HTTP headers &amp; query parameters (optional)</span>
+                  </button>
+                  ${
+                    state.settingsAdvancedOpen
+                      ? `
+                        <div class="adv-grid">
+                          <label class="field">
+                            <span>Custom HTTP Headers <small class="field-hint">(one <code>Header: Value</code> per line; never put API keys here)</small></span>
+                            <textarea name="headers_text" rows="3" placeholder="HTTP-Referer: https://example.com&#10;X-Title: Co">${escapeHtml(
+                              d.headers_text
+                            )}</textarea>
+                          </label>
+                          <label class="field">
+                            <span>URL Query Params <small class="field-hint">(one <code>key=value</code> per line)</small></span>
+                            <textarea name="qparams_text" rows="3" placeholder="api-version=2025-04-01-preview">${escapeHtml(
+                              d.qparams_text
+                            )}</textarea>
+                          </label>
+                        </div>
+                      `
+                      : ""
+                  }
+                </div>
+              `
+              : ""
+          }
+
+          <div class="settings-divider"></div>
+
+          <div class="settings-card-title">3. Runtime &amp; Retention Preferences</div>
+          <div class="field-row field-row-3">
+            <label class="field">
+              <span>OpenAI Speed Tier</span>
+              <select name="default_speed">
+                <option value="inherit" ${
+                  d.default_speed === "inherit" ? "selected" : ""
+                }>Auto (${escapeHtml(cfgSpeedLabel)})</option>
+                <option value="fast" ${
+                  d.default_speed === "fast" ? "selected" : ""
+                }>⚡ Fast (~2x)</option>
+                <option value="standard" ${
+                  d.default_speed === "standard" ? "selected" : ""
+                }>Standard (1x)</option>
+                <option value="ultrafast" ${
+                  d.default_speed === "ultrafast" ? "selected" : ""
+                }>⚡ Ultrafast</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Retained History (runs)</span>
+              <input
+                type="number"
+                name="max_jobs"
+                min="1"
+                max="100000"
+                value="${escapeHtml(d.max_jobs)}"
+              />
+            </label>
+
+            <label class="field">
+              <span>Custom <code>codex</code> Binary <small class="field-hint">(optional)</small></span>
+              <input
+                type="text"
+                name="codex_bin"
+                value="${escapeHtml(d.codex_bin)}"
+                placeholder="${escapeHtml(state.engine.codex_bin || "auto-detect")}"
+              />
+            </label>
+          </div>
+
+          ${
+            state.testResult
+              ? `
+                <div class="test-banner ${
+                  state.testResult.ok ? "test-banner-ok" : "test-banner-err"
+                }" id="settings-test-banner">
+                  <div class="test-banner-title">${
+                    state.testResult.ok ? "✓ " : "✕ "
+                  }${escapeHtml(state.testResult.message)}</div>
+                  ${
+                    state.testResult.detail
+                      ? `<div class="test-banner-detail">${escapeHtml(
+                          state.testResult.detail
+                        )}</div>`
+                      : ""
+                  }
+                </div>
+              `
+              : ""
+          }
+
+          <div class="settings-actions">
+            <div class="settings-actions-left">
+              <button
+                type="button"
+                class="quiet-btn"
+                id="btn-test-provider"
+                ${state.testingConnection ? "disabled" : ""}
+              >
+                ${state.testingConnection ? "Testing..." : "Test Connection"}
+              </button>
+              ${
+                !isEditingActive
+                  ? `<button type="button" class="quiet-btn" id="btn-save-draft" ${
+                      state.savingSettings ? "disabled" : ""
+                    }>Save Draft</button>`
+                  : ""
+              }
+            </div>
+            <button
+              type="submit"
+              class="primary-btn"
+              ${state.savingSettings ? "disabled" : ""}
+            >
+              ${
+                state.savingSettings
+                  ? "Saving..."
+                  : isEditingActive
+                  ? `Save ${escapeHtml(prof.label || pid)} Settings`
+                  : `Save &amp; Use ${escapeHtml(prof.label || pid)}`
+              }
+            </button>
+          </div>
+        </form>
+
+        <section class="settings-card">
+          <div class="settings-card-head">
+            <button type="button" class="trace-toggle" id="btn-toggle-toml-export">
+              <span class="trace-arrow">${state.settingsTomlOpen ? "▾" : "▸"}</span>
+              <span>Optional: Export <code>~/.codex/config.toml</code> snippet (key-free)</span>
+            </button>
+            ${
+              state.settingsTomlOpen
+                ? '<button type="button" class="quiet-btn" id="btn-copy-toml">Copy TOML</button>'
+                : ""
+            }
+          </div>
+          ${
+            state.settingsTomlOpen
+              ? `
+                <pre class="toml-pre"><code id="settings-toml-code">${escapeHtml(
+                  buildLiveTomlSnippet(prof, d)
+                )}</code></pre>
+              `
+              : ""
+          }
+        </section>
+      </div>
+    </div>
+  `;
+}
+
 function buildModalsHtml() {
   let html = "";
   if (state.launchModalOpen) {
@@ -1262,6 +2114,8 @@ function buildModalsHtml() {
       (state.sessions[0] && state.sessions[0].cwd) ||
       "";
     const matchedProj = state.knownProjects.find((p) => p.root === defaultCwd);
+    const provOrder = state.settings.provider_order || [];
+    const provMap = state.settings.providers || {};
 
     html += `
       <div class="modal-mask">
@@ -1271,7 +2125,7 @@ function buildModalsHtml() {
             <button type="button" class="link-btn" id="btn-close-modal">Close</button>
           </div>
           <div class="modal-body">
-            <div class="field-row field-row-3">
+            <div class="field-row">
               <label class="field">
                 <span>Type</span>
                 <select name="kind" id="launch-kind">
@@ -1280,13 +2134,33 @@ function buildModalsHtml() {
                 </select>
               </label>
               <label class="field">
+                <span>Provider</span>
+                <select name="provider" id="launch-provider-select">
+                  <option value="active_pref" selected>Active (${escapeHtml(
+                    state.engine.active_provider_label || "Codex Login"
+                  )})</option>
+                  ${provOrder
+                    .map((k) => {
+                      const p = provMap[k];
+                      if (!p) return "";
+                      return `<option value="${escapeHtml(k)}">${escapeHtml(
+                        p.label || k
+                      )}${p.model ? ` · ${escapeHtml(p.model)}` : ""}</option>`;
+                    })
+                    .join("")}
+                </select>
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label class="field">
                 <span>Effort</span>
                 <select name="effort">
+                  <option value="provider_pref" id="launch-effort-default-opt" selected>Provider default (${escapeHtml(
+                    state.engine.default_effort || "max"
+                  )})</option>
                   ${EFFORT_CHOICES.map(
-                    (ef) =>
-                      `<option value="${ef}" ${
-                        ef === state.engine.default_effort ? "selected" : ""
-                      }>${ef}</option>`
+                    (ef) => `<option value="${ef}">${ef}</option>`
                   ).join("")}
                 </select>
               </label>
@@ -1360,49 +2234,6 @@ function buildModalsHtml() {
     `;
   }
 
-  if (state.modelModalOpen) {
-    const curDefSpeed = state.engine.default_speed || "inherit";
-    const cfgLabel = formatSpeedLabel(state.engine.codex_config_speed) || "Standard";
-    html += `
-      <div class="modal-mask">
-        <form class="modal-dialog modal-narrow" id="form-model">
-          <div class="modal-bar">
-            <h3>Model &amp; Speed Defaults</h3>
-            <button type="button" class="link-btn" id="btn-close-modal">Close</button>
-          </div>
-          <div class="modal-body">
-            <label class="field">
-              <span>Default Model</span>
-              <input type="text" name="default_model" value="${escapeHtml(
-                state.engine.default_model || ""
-              )}" placeholder="gpt-6.2-astra" required />
-            </label>
-            <label class="field">
-              <span>Default Speed Tier</span>
-              <select name="default_speed">
-                <option value="inherit" ${
-                  curDefSpeed === "inherit" ? "selected" : ""
-                }>Auto — follow config.toml (${escapeHtml(cfgLabel)})</option>
-                <option value="fast" ${
-                  curDefSpeed === "fast" ? "selected" : ""
-                }>⚡ Fast (~2x speed)</option>
-                <option value="standard" ${
-                  curDefSpeed === "standard" ? "selected" : ""
-                }>Standard (1x quota)</option>
-                <option value="ultrafast" ${
-                  curDefSpeed === "ultrafast" ? "selected" : ""
-                }>⚡ Ultrafast (Astra / Sol)</option>
-              </select>
-            </label>
-          </div>
-          <div class="modal-foot">
-            <span class="subtle-meta">Applies to new runs</span>
-            <button type="submit" class="primary-btn">Save</button>
-          </div>
-        </form>
-      </div>
-    `;
-  }
   return html;
 }
 
@@ -1417,6 +2248,15 @@ function renderReader() {
   const prevScroll = document.getElementById("reader-scroll")?.scrollTop ?? 0;
   pane.innerHTML = buildReaderHtml();
   const nextScroll = document.getElementById("reader-scroll");
+  if (nextScroll) nextScroll.scrollTop = prevScroll;
+}
+
+function renderSettings() {
+  const pane = document.getElementById("settings-pane");
+  if (!pane) return;
+  const prevScroll = document.getElementById("settings-scroll")?.scrollTop ?? 0;
+  pane.innerHTML = buildSettingsHtml();
+  const nextScroll = document.getElementById("settings-scroll");
   if (nextScroll) nextScroll.scrollTop = prevScroll;
 }
 
@@ -1436,11 +2276,24 @@ function renderApp() {
   const listScroll = document.getElementById("session-list")?.scrollTop ?? 0;
   const readScroll = document.getElementById("reader-scroll")?.scrollTop ?? 0;
 
-  shell.className = `shell ${state.mobileDetailOpen ? "mobile-reading" : ""}`;
+  const isSettings = state.activeView === "settings";
+  shell.className = `shell ${state.mobileDetailOpen ? "mobile-reading" : ""} ${
+    isSettings ? "view-settings" : ""
+  }`.trim();
+  const layoutEl = document.querySelector(".layout");
+  const settingsEl = document.getElementById("settings-pane");
+  if (layoutEl) layoutEl.style.display = isSettings ? "none" : "";
+  if (settingsEl) {
+    settingsEl.style.display = isSettings ? "flex" : "none";
+    if (isSettings && !settingsEl.innerHTML.trim()) {
+      settingsEl.innerHTML = buildSettingsHtml();
+    }
+  }
+
   document.getElementById("topbar").innerHTML = buildTopbarHtml();
   document.getElementById("sidebar-pane").innerHTML = buildSidebarHtml();
   document.getElementById("reader-pane").innerHTML = buildReaderHtml();
-  // Leave #modal-layer untouched so background polling never disturbs typing
+  // Leave #settings-pane and #modal-layer untouched during background polling so typing is never disturbed!
 
   const newList = document.getElementById("session-list");
   if (newList) newList.scrollTop = listScroll;
@@ -1507,9 +2360,90 @@ function wireEvents() {
       return;
     }
 
-    if (target.id === "btn-edit-model") {
-      state.modelModalOpen = true;
-      renderModals();
+    if (
+      target.id === "btn-toggle-settings" ||
+      target.id === "btn-open-settings-pill"
+    ) {
+      if (state.activeView === "settings") {
+        syncSettingsDraftFromDom();
+        state.activeView = "sessions";
+        renderApp();
+      } else {
+        state.activeView = "settings";
+        if (!state.settingsDraft) {
+          loadDraftForProvider(state.settings.active_provider || "codex_login");
+        }
+        renderApp();
+        renderSettings();
+      }
+      return;
+    }
+
+    if (target.id === "btn-close-settings") {
+      syncSettingsDraftFromDom();
+      state.activeView = "sessions";
+      renderApp();
+      return;
+    }
+
+    if (target.dataset.selectProvider) {
+      if (target.dataset.selectProvider === state.editingProviderId && state.settingsDraft) {
+        return;
+      }
+      loadDraftForProvider(target.dataset.selectProvider);
+      renderSettings();
+      return;
+    }
+
+    if (target.dataset.pickModel) {
+      syncSettingsDraftFromDom();
+      if (state.settingsDraft) {
+        state.settingsDraft.model = target.dataset.pickModel;
+        state.settingsDirty = true;
+        state.settingsDraftSeq += 1;
+        state.testResult = null;
+        renderSettings();
+      }
+      return;
+    }
+
+    if (target.id === "btn-toggle-adv-settings") {
+      syncSettingsDraftFromDom();
+      state.settingsAdvancedOpen = !state.settingsAdvancedOpen;
+      renderSettings();
+      return;
+    }
+
+    if (target.id === "btn-toggle-toml-export") {
+      syncSettingsDraftFromDom();
+      state.settingsTomlOpen = !state.settingsTomlOpen;
+      renderSettings();
+      return;
+    }
+
+    if (target.id === "btn-copy-toml") {
+      syncSettingsDraftFromDom();
+      const prof =
+        (state.settings.providers || {})[state.editingProviderId] || {};
+      const snippet = buildLiveTomlSnippet(prof, state.settingsDraft);
+      if (snippet) {
+        await copyText(snippet, "Copied config.toml snippet");
+      }
+      return;
+    }
+
+    if (target.id === "btn-test-provider") {
+      await handleTestProviderConnection();
+      return;
+    }
+
+    if (target.id === "btn-save-draft") {
+      await handleSaveProviderSettings({ setActive: false });
+      return;
+    }
+
+    if (target.id === "btn-clear-api-key") {
+      await handleClearSavedApiKey();
       return;
     }
 
@@ -1519,6 +2453,10 @@ function wireEvents() {
     }
 
     if (target.id === "btn-open-launch") {
+      if (state.activeView === "settings") {
+        state.activeView = "sessions";
+        renderApp();
+      }
       state.launchModalOpen = true;
       renderModals();
       return;
@@ -1526,7 +2464,6 @@ function wireEvents() {
 
     if (target.id === "btn-close-modal") {
       state.launchModalOpen = false;
-      state.modelModalOpen = false;
       renderModals();
       return;
     }
@@ -1662,10 +2599,33 @@ function wireEvents() {
     if (e.target && e.target.id === "search-input") {
       state.searchQuery = e.target.value;
       renderApp();
+      return;
+    }
+    if (e.target && e.target.closest && e.target.closest("#form-provider-settings")) {
+      syncSettingsDraftFromDom();
+      state.settingsDirty = true;
+      state.settingsDraftSeq += 1;
+      state.testResult = null;
+      if (state.settingsTomlOpen) {
+        const codeEl = document.getElementById("settings-toml-code");
+        const prof = (state.settings.providers || {})[state.editingProviderId] || {};
+        if (codeEl) codeEl.textContent = buildLiveTomlSnippet(prof, state.settingsDraft);
+      }
     }
   });
 
   document.addEventListener("change", (e) => {
+    if (e.target && e.target.id === "launch-provider-select") {
+      const val = e.target.value;
+      const optEl = document.getElementById("launch-effort-default-opt");
+      if (optEl) {
+        const p = val && val !== "active_pref" ? (state.settings.providers || {})[val] : null;
+        const eff = (p && p.effort) || state.engine.default_effort || "max";
+        optEl.textContent = `Provider default (${eff})`;
+      }
+      return;
+    }
+
     if (e.target && e.target.id === "launch-project-select") {
       const val = e.target.value;
       const cwdInp = document.getElementById("launch-cwd-input");
@@ -1689,6 +2649,21 @@ function wireEvents() {
           baseWrap.style.display = isRev && scopeEl.value === "base" ? "" : "none";
         }
       }
+      return;
+    }
+
+    if (e.target && e.target.closest && e.target.closest("#form-provider-settings")) {
+      syncSettingsDraftFromDom();
+      state.settingsDirty = true;
+      state.settingsDraftSeq += 1;
+      state.testResult = null;
+      if (e.target.name === "requires_auth") {
+        renderSettings();
+      } else if (state.settingsTomlOpen) {
+        const codeEl = document.getElementById("settings-toml-code");
+        const prof = (state.settings.providers || {})[state.editingProviderId] || {};
+        if (codeEl) codeEl.textContent = buildLiveTomlSnippet(prof, state.settingsDraft);
+      }
     }
   });
 
@@ -1704,8 +2679,9 @@ function wireEvents() {
       }
       await handleLaunchTask({
         kind,
+        provider: String(fd.get("provider") || "active_pref"),
         cwd: String(fd.get("cwd") || "").trim(),
-        effort: String(fd.get("effort") || state.engine.default_effort),
+        effort: String(fd.get("effort") || "provider_pref"),
         speed: String(fd.get("speed") || "default_pref"),
         scope: String(fd.get("scope") || "uncommitted"),
         base_branch: String(fd.get("base_branch") || "main").trim(),
@@ -1714,16 +2690,10 @@ function wireEvents() {
       return;
     }
 
-    if (e.target && e.target.id === "form-model") {
+    if (e.target && e.target.id === "form-provider-settings") {
       e.preventDefault();
-      const fd = new FormData(e.target);
-      const model = String(fd.get("default_model") || "").trim();
-      const speed = String(fd.get("default_speed") || "inherit").trim();
-      state.modelModalOpen = false;
-      renderModals();
-      const updates = { default_speed: speed };
-      if (model) updates.default_model = model;
-      await handleSetDefaults(updates);
+      await handleSaveProviderSettings({ setActive: true });
+      return;
     }
   });
 }

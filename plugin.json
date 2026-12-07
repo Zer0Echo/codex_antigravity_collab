@@ -1,7 +1,7 @@
 {
   "name": "codex-collab",
   "displayName": "Co (Codex Collab)",
-  "version": "1.9.0",
+  "version": "2.0.0",
   "description": "Co [27] — Your independent second-opinion reasoning partner in Google Antigravity. Orchestrates OpenAI Codex CLI (GPT) via a zero-dependency hybrid MCP bridge with a full-page Left Sidebar & Side Pane console for live job monitoring, scientific falsification, proof audits, and Proven-by-Run code review.",
   "logo": "assets/logo.svg",
   "author": {
